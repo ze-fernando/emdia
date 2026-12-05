@@ -1,11 +1,26 @@
 import type { BottomTabBarProps } from "@react-navigation/bottom-tabs";
-import { fireEvent, render, screen } from "@testing-library/react-native";
+import {
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react-native";
+import { Dimensions } from "react-native";
 import { MobileTabBar } from "./MobileTabBar";
+
+const baseDimensions = Dimensions.get.bind(Dimensions);
+
+function mockFontScale(fontScale: number) {
+  return jest.spyOn(Dimensions, "get").mockImplementation((dimension) => ({
+    ...baseDimensions(dimension),
+    fontScale,
+  }));
+}
 
 const routeNames = [
   "Home",
-  "Create",
   "Categories",
+  "Create",
   "Responsibles",
   "Settings",
 ] as const;
@@ -42,6 +57,10 @@ async function renderMobileTabBar(defaultPrevented = false) {
 }
 
 describe("MobileTabBar", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it("uses concise labels and complete accessible names", async () => {
     await renderMobileTabBar();
 
@@ -83,5 +102,36 @@ describe("MobileTabBar", () => {
       canPreventDefault: true,
     });
     expect(navigation.navigate).not.toHaveBeenCalled();
+  });
+
+  it("renders the create button in the center of the bar", async () => {
+    await renderMobileTabBar();
+
+    const items = screen.getByTestId("mobile-tab-bar-items");
+    const orderedIds = [
+      "tab-home",
+      "tab-categories",
+      "tab-create",
+      "tab-responsibles",
+      "tab-settings",
+    ];
+    orderedIds.forEach((testID, index) => {
+      expect(items.children[index]).toBe(within(items).getByTestId(testID));
+    });
+    expect(items.children).toHaveLength(orderedIds.length);
+    expect(
+      within(screen.getByTestId("tab-create")).getByTestId(
+        "action-create-transaction"
+      )
+    ).toBeTruthy();
+  });
+
+  it("keeps the create item at grid width with large fonts", async () => {
+    mockFontScale(1.5);
+    await renderMobileTabBar();
+
+    expect(screen.getByTestId("tab-create")).toHaveStyle({
+      flexBasis: "33.333%",
+    });
   });
 });
