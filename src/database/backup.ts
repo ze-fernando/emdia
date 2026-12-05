@@ -1,17 +1,25 @@
 import * as SQLite from "expo-sqlite";
-import { isValidDateKey, isValidMonthKey } from "./dates";
+import {
+  isValidDateKey,
+  isValidMonthKey,
+  normalizePaidAtToLocalDate,
+} from "./dates";
 import { DatabaseError } from "./errors";
 import { getDatabaseVersion, MIGRATIONS } from "./migrations";
 import {
   ensureRecurringInstallmentsInTransaction,
   type EnsureRecurringInstallmentsResult,
 } from "./recurrence";
-import { nowIsoUtc } from "./utils";
+import { DEFAULT_SELF_OWNER_NAME, LEGACY_SELF_OWNER_NAME } from "./seed";
+import { MAX_INSTALLMENTS_COUNT } from "./transactionLimits";
+import { generateUuid, nowIsoUtc } from "./utils";
 
 export const BACKUP_APP = "emdia" as const;
 export const BACKUP_FORMAT = "emdia-backup" as const;
 export const BACKUP_VERSION = 1 as const;
 export const MAX_BACKUP_FILE_SIZE_BYTES = 20 * 1024 * 1024;
+export const MAX_BACKUP_NAME_LENGTH = 120;
+export const MAX_BACKUP_NOTES_LENGTH = 2000;
 const MIN_BACKUP_DATE_YEAR = 1970;
 const MAX_BACKUP_DATE_YEAR = 2100;
 const ISO_TIMESTAMP_REGEX =
@@ -100,6 +108,8 @@ export interface BackupTransactionRow {
   recurrence: number;
   active: number;
   notes: string | null;
+  purchase_date: string | null;
+  template_amount: number | null;
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
@@ -114,6 +124,20 @@ export interface BackupInstallmentRow {
   due_date: string;
   paid_at: string | null;
   status: "PENDING" | "PAID";
+  override_name: string | null;
+  override_category_id: string | null;
+  override_category_set: number;
+  override_owner_id: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+export interface BackupInstallmentPaymentRow {
+  id: string;
+  installment_id: string;
+  amount: number;
+  paid_at: string;
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
@@ -140,6 +164,7 @@ export interface BackupTablesV1 {
   category_budgets: BackupCategoryBudgetRow[];
   transactions: BackupTransactionRow[];
   installments: BackupInstallmentRow[];
+  installment_payments: BackupInstallmentPaymentRow[];
   investment_contributions: BackupInvestmentContributionRow[];
 }
 
@@ -162,6 +187,7 @@ export interface BackupTableCounts {
   category_budgets: number;
   transactions: number;
   installments: number;
+  installment_payments: number;
   investment_contributions: number;
 }
 
@@ -183,6 +209,92 @@ export interface RestoreBackupOptions {
   referenceDate?: Date;
 }
 
+export type BackupPayloadMigrationStep = (
+  tables: BackupTablesV1
+) => BackupTablesV1;
+
+const BACKUP_SCHEMA_MIGRATIONS: Record<number, BackupPayloadMigrationStep> = {
+  // v2 adicionou transactions.purchase_date; backups v1 não têm a data da compra.
+  2: (tables) => ({
+    ...tables,
+    transactions: tables.transactions.map((row) => ({
+      ...row,
+      purchase_date: row.purchase_date ?? null,
+    })),
+  }),
+  // v3 renomeou o responsável próprio de "EU" para "Você" (só se for exatamente "EU").
+  3: (tables) => ({
+    ...tables,
+    owners: tables.owners.map((row) =>
+      row.is_self === 1 &&
+      row.deleted_at === null &&
+      row.name === LEGACY_SELF_OWNER_NAME
+        ? { ...row, name: DEFAULT_SELF_OWNER_NAME }
+        : row
+    ),
+  }),
+  // v4 padronizou installments.paid_at como date key local (YYYY-MM-DD).
+  4: (tables) => ({
+    ...tables,
+    installments: tables.installments.map((row) => ({
+      ...row,
+      paid_at: normalizePaidAtToLocalDate(row.paid_at),
+    })),
+  }),
+  // v5 adicionou installment_payments; backups antigos geram 1 pagamento por parcela com paid_amount > 0.
+  5: (tables) => ({
+    ...tables,
+    installment_payments: tables.installments
+      .filter((row) => row.paid_amount > 0)
+      .map((row) => ({
+        id: generateUuid(),
+        installment_id: row.id,
+        amount: row.paid_amount,
+        paid_at:
+          normalizePaidAtToLocalDate(row.paid_at) ?? row.due_date.slice(0, 10),
+        created_at: row.updated_at,
+        updated_at: row.updated_at,
+        deleted_at: row.deleted_at,
+      })),
+  }),
+  // v6 adicionou overrides por ocorrência em installments e template_amount em transactions.
+  6: (tables) => {
+    const lastAmountByTx = new Map<
+      string,
+      { number: number; amount: number }
+    >();
+    for (const inst of tables.installments) {
+      if (inst.deleted_at !== null) continue;
+      const prev = lastAmountByTx.get(inst.transaction_id);
+      if (!prev || inst.number > prev.number) {
+        lastAmountByTx.set(inst.transaction_id, {
+          number: inst.number,
+          amount: inst.amount,
+        });
+      }
+    }
+    return {
+      ...tables,
+      transactions: tables.transactions.map((row) => ({
+        ...row,
+        template_amount:
+          row.recurrence === 1
+            ? (row.template_amount ??
+              lastAmountByTx.get(row.id)?.amount ??
+              row.amount)
+            : null,
+      })),
+      installments: tables.installments.map((row) => ({
+        ...row,
+        override_name: row.override_name ?? null,
+        override_category_id: row.override_category_id ?? null,
+        override_category_set: row.override_category_set ?? 0,
+        override_owner_id: row.override_owner_id ?? null,
+      })),
+    };
+  },
+};
+
 const BACKUP_TABLE_NAMES: readonly (keyof BackupTablesV1)[] = [
   "categories",
   "owners",
@@ -193,6 +305,7 @@ const BACKUP_TABLE_NAMES: readonly (keyof BackupTablesV1)[] = [
   "category_budgets",
   "transactions",
   "installments",
+  "installment_payments",
   "investment_contributions",
 ];
 
@@ -204,9 +317,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function assertNonEmptyString(value: unknown, field: string): string {
+function assertNonEmptyString(
+  value: unknown,
+  field: string,
+  maxLength?: number
+): string {
   if (typeof value !== "string" || value.trim().length === 0) {
     validationError(`Campo obrigatório inválido: ${field}.`);
+  }
+  if (maxLength !== undefined && value.length > maxLength) {
+    validationError(
+      `Campo ${field} excede o limite máximo de ${maxLength} caracteres.`
+    );
   }
   return value;
 }
@@ -218,9 +340,18 @@ function assertString(value: unknown, field: string): string {
   return value;
 }
 
-function assertNullableString(value: unknown, field: string): string | null {
+function assertNullableString(
+  value: unknown,
+  field: string,
+  maxLength?: number
+): string | null {
   if (value !== null && typeof value !== "string") {
     validationError(`Campo texto opcional inválido: ${field}.`);
+  }
+  if (value !== null && maxLength !== undefined && value.length > maxLength) {
+    validationError(
+      `Campo ${field} excede o limite máximo de ${maxLength} caracteres.`
+    );
   }
   return value;
 }
@@ -315,7 +446,11 @@ function validateCategoryRow(
   const prefix = `categories[${index}]`;
   return {
     id: assertNonEmptyString(row.id, `${prefix}.id`),
-    name: assertNonEmptyString(row.name, `${prefix}.name`),
+    name: assertNonEmptyString(
+      row.name,
+      `${prefix}.name`,
+      MAX_BACKUP_NAME_LENGTH
+    ),
     color: assertNullableString(row.color, `${prefix}.color`),
     icon: assertNullableString(row.icon, `${prefix}.icon`),
     created_at: assertIsoTimestamp(row.created_at, `${prefix}.created_at`),
@@ -334,7 +469,11 @@ function validateOwnerRow(
   const prefix = `owners[${index}]`;
   return {
     id: assertNonEmptyString(row.id, `${prefix}.id`),
-    name: assertNonEmptyString(row.name, `${prefix}.name`),
+    name: assertNonEmptyString(
+      row.name,
+      `${prefix}.name`,
+      MAX_BACKUP_NAME_LENGTH
+    ),
     is_self: assertBinaryFlag(row.is_self, `${prefix}.is_self`),
     created_at: assertIsoTimestamp(row.created_at, `${prefix}.created_at`),
     updated_at: assertIsoTimestamp(row.updated_at, `${prefix}.updated_at`),
@@ -356,7 +495,11 @@ function validateInvoiceRow(
       : assertInteger(row.closing_day, `${prefix}.closing_day`, 1, 31);
   return {
     id: assertNonEmptyString(row.id, `${prefix}.id`),
-    name: assertNonEmptyString(row.name, `${prefix}.name`),
+    name: assertNonEmptyString(
+      row.name,
+      `${prefix}.name`,
+      MAX_BACKUP_NAME_LENGTH
+    ),
     limit_amount: assertInteger(row.limit_amount, `${prefix}.limit_amount`, 0),
     color: assertNullableString(row.color, `${prefix}.color`),
     due_day: assertInteger(row.due_day, `${prefix}.due_day`, 1, 31),
@@ -395,7 +538,11 @@ function validateInvestmentRow(
   const prefix = `investments[${index}]`;
   return {
     id: assertNonEmptyString(row.id, `${prefix}.id`),
-    name: assertNonEmptyString(row.name, `${prefix}.name`),
+    name: assertNonEmptyString(
+      row.name,
+      `${prefix}.name`,
+      MAX_BACKUP_NAME_LENGTH
+    ),
     type: assertNullableString(row.type, `${prefix}.type`),
     institution: assertNullableString(row.institution, `${prefix}.institution`),
     current_balance: assertInteger(
@@ -403,7 +550,11 @@ function validateInvestmentRow(
       `${prefix}.current_balance`,
       0
     ),
-    notes: assertNullableString(row.notes, `${prefix}.notes`),
+    notes: assertNullableString(
+      row.notes,
+      `${prefix}.notes`,
+      MAX_BACKUP_NOTES_LENGTH
+    ),
     created_at: assertIsoTimestamp(row.created_at, `${prefix}.created_at`),
     updated_at: assertIsoTimestamp(row.updated_at, `${prefix}.updated_at`),
     deleted_at: assertNullableIsoTimestamp(
@@ -459,7 +610,11 @@ function validateTransactionRow(
   }
   return {
     id: assertNonEmptyString(row.id, `${prefix}.id`),
-    name: assertNonEmptyString(row.name, `${prefix}.name`),
+    name: assertNonEmptyString(
+      row.name,
+      `${prefix}.name`,
+      MAX_BACKUP_NAME_LENGTH
+    ),
     type: row.type,
     amount: assertInteger(row.amount, `${prefix}.amount`, 1),
     category_id: assertNullableString(row.category_id, `${prefix}.category_id`),
@@ -469,11 +624,26 @@ function validateTransactionRow(
     installments_count: assertInteger(
       row.installments_count,
       `${prefix}.installments_count`,
-      1
+      1,
+      MAX_INSTALLMENTS_COUNT
     ),
     recurrence: assertBinaryFlag(row.recurrence, `${prefix}.recurrence`),
     active: assertBinaryFlag(row.active, `${prefix}.active`),
-    notes: assertNullableString(row.notes, `${prefix}.notes`),
+    notes: assertNullableString(
+      row.notes,
+      `${prefix}.notes`,
+      MAX_BACKUP_NOTES_LENGTH
+    ),
+    // Ausente em backups anteriores ao schema v2.
+    purchase_date:
+      row.purchase_date === undefined || row.purchase_date === null
+        ? null
+        : assertBoundedDateKey(row.purchase_date, `${prefix}.purchase_date`),
+    // Ausente em backups anteriores ao schema v6.
+    template_amount:
+      row.template_amount === undefined || row.template_amount === null
+        ? null
+        : assertInteger(row.template_amount, `${prefix}.template_amount`, 1),
     created_at: assertIsoTimestamp(row.created_at, `${prefix}.created_at`),
     updated_at: assertIsoTimestamp(row.updated_at, `${prefix}.updated_at`),
     deleted_at: assertNullableIsoTimestamp(
@@ -498,6 +668,40 @@ function validateInstallmentRow(
     0,
     amount
   );
+  const overrideName =
+    row.override_name === undefined || row.override_name === null
+      ? null
+      : assertNonEmptyString(
+          row.override_name,
+          `${prefix}.override_name`,
+          MAX_BACKUP_NAME_LENGTH
+        );
+  const overrideCategoryId =
+    row.override_category_id === undefined || row.override_category_id === null
+      ? null
+      : assertNonEmptyString(
+          row.override_category_id,
+          `${prefix}.override_category_id`
+        );
+  const overrideCategorySet =
+    row.override_category_set === undefined
+      ? 0
+      : assertBinaryFlag(
+          row.override_category_set,
+          `${prefix}.override_category_set`
+        );
+  if (overrideCategoryId !== null && overrideCategorySet !== 1) {
+    validationError(
+      `Override de categoria inconsistente em ${prefix}.override_category_set.`
+    );
+  }
+  const overrideOwnerId =
+    row.override_owner_id === undefined || row.override_owner_id === null
+      ? null
+      : assertNonEmptyString(
+          row.override_owner_id,
+          `${prefix}.override_owner_id`
+        );
   return {
     id: assertNonEmptyString(row.id, `${prefix}.id`),
     transaction_id: assertNonEmptyString(
@@ -510,6 +714,32 @@ function validateInstallmentRow(
     due_date: assertBoundedDateKey(row.due_date, `${prefix}.due_date`),
     paid_at: assertNullableIsoTimestamp(row.paid_at, `${prefix}.paid_at`),
     status: row.status,
+    override_name: overrideName,
+    override_category_id: overrideCategoryId,
+    override_category_set: overrideCategorySet,
+    override_owner_id: overrideOwnerId,
+    created_at: assertIsoTimestamp(row.created_at, `${prefix}.created_at`),
+    updated_at: assertIsoTimestamp(row.updated_at, `${prefix}.updated_at`),
+    deleted_at: assertNullableIsoTimestamp(
+      row.deleted_at,
+      `${prefix}.deleted_at`
+    ),
+  };
+}
+
+function validateInstallmentPaymentRow(
+  row: Record<string, unknown>,
+  index: number
+): BackupInstallmentPaymentRow {
+  const prefix = `installment_payments[${index}]`;
+  return {
+    id: assertNonEmptyString(row.id, `${prefix}.id`),
+    installment_id: assertNonEmptyString(
+      row.installment_id,
+      `${prefix}.installment_id`
+    ),
+    amount: assertInteger(row.amount, `${prefix}.amount`, 1),
+    paid_at: assertBoundedDateKey(row.paid_at, `${prefix}.paid_at`),
     created_at: assertIsoTimestamp(row.created_at, `${prefix}.created_at`),
     updated_at: assertIsoTimestamp(row.updated_at, `${prefix}.updated_at`),
     deleted_at: assertNullableIsoTimestamp(
@@ -535,7 +765,11 @@ function validateInvestmentContributionRow(
       row.contributed_at,
       `${prefix}.contributed_at`
     ),
-    notes: assertNullableString(row.notes, `${prefix}.notes`),
+    notes: assertNullableString(
+      row.notes,
+      `${prefix}.notes`,
+      MAX_BACKUP_NOTES_LENGTH
+    ),
     created_at: assertIsoTimestamp(row.created_at, `${prefix}.created_at`),
     updated_at: assertIsoTimestamp(row.updated_at, `${prefix}.updated_at`),
     deleted_at: assertNullableIsoTimestamp(
@@ -567,7 +801,8 @@ function validateReferentialIntegrity(tables: BackupTablesV1): void {
   const investmentIds = collectUniqueIds(tables.investments, "investments");
   collectUniqueIds(tables.category_budgets, "category_budgets");
   const transactionIds = collectUniqueIds(tables.transactions, "transactions");
-  collectUniqueIds(tables.installments, "installments");
+  const installmentIds = collectUniqueIds(tables.installments, "installments");
+  collectUniqueIds(tables.installment_payments, "installment_payments");
   collectUniqueIds(tables.investment_contributions, "investment_contributions");
 
   const settingKeys = new Set<string>();
@@ -637,6 +872,11 @@ function validateReferentialIntegrity(tables: BackupTablesV1): void {
         `Lançamento ${transaction.id} referencia cartão inexistente: ${transaction.invoice_id}.`
       );
     }
+    if (transaction.recurrence === 0 && transaction.template_amount !== null) {
+      validationError(
+        `Lançamento não recorrente ${transaction.id} não pode ter template_amount.`
+      );
+    }
   }
 
   const activeInstallmentKeys = new Set<string>();
@@ -644,6 +884,22 @@ function validateReferentialIntegrity(tables: BackupTablesV1): void {
     if (!transactionIds.has(installment.transaction_id)) {
       validationError(
         `Parcela ${installment.id} referencia lançamento inexistente: ${installment.transaction_id}.`
+      );
+    }
+    if (
+      installment.override_category_id !== null &&
+      !categoryIds.has(installment.override_category_id)
+    ) {
+      validationError(
+        `Parcela ${installment.id} referencia categoria inexistente em override: ${installment.override_category_id}.`
+      );
+    }
+    if (
+      installment.override_owner_id !== null &&
+      !ownerIds.has(installment.override_owner_id)
+    ) {
+      validationError(
+        `Parcela ${installment.id} referencia responsável inexistente em override: ${installment.override_owner_id}.`
       );
     }
     if (installment.deleted_at === null) {
@@ -657,10 +913,42 @@ function validateReferentialIntegrity(tables: BackupTablesV1): void {
     }
   }
 
+  for (const payment of tables.installment_payments) {
+    if (!installmentIds.has(payment.installment_id)) {
+      validationError(
+        `Pagamento ${payment.id} referencia parcela inexistente: ${payment.installment_id}.`
+      );
+    }
+  }
+
   for (const contribution of tables.investment_contributions) {
     if (!investmentIds.has(contribution.investment_id)) {
       validationError(
         `Aporte ${contribution.id} referencia investimento inexistente: ${contribution.investment_id}.`
+      );
+    }
+  }
+}
+
+function validatePaymentCacheConsistency(tables: BackupTablesV1): void {
+  const activePaidByInstallment = new Map<string, number>();
+  for (const payment of tables.installment_payments) {
+    if (payment.deleted_at === null) {
+      activePaidByInstallment.set(
+        payment.installment_id,
+        (activePaidByInstallment.get(payment.installment_id) ?? 0) +
+          payment.amount
+      );
+    }
+  }
+
+  for (const installment of tables.installments) {
+    const activePaid = activePaidByInstallment.get(installment.id) ?? 0;
+    const expectedPaid =
+      installment.deleted_at === null ? installment.paid_amount : 0;
+    if (activePaid !== expectedPaid) {
+      validationError(
+        `Soma de pagamentos inconsistente para a parcela ${installment.id}.`
       );
     }
   }
@@ -677,6 +965,7 @@ export function buildBackupCounts(tables: BackupTablesV1): BackupTableCounts {
     category_budgets: tables.category_budgets.length,
     transactions: tables.transactions.length,
     installments: tables.installments.length,
+    installment_payments: tables.installment_payments.length,
     investment_contributions: tables.investment_contributions.length,
   };
 }
@@ -733,6 +1022,7 @@ export async function exportDatabaseBackup(
   let category_budgets: BackupCategoryBudgetRow[] = [];
   let transactions: BackupTransactionRow[] = [];
   let installments: BackupInstallmentRow[] = [];
+  let installment_payments: BackupInstallmentPaymentRow[] = [];
   let investment_contributions: BackupInvestmentContributionRow[] = [];
 
   await db.withTransactionAsync(async () => {
@@ -766,12 +1056,16 @@ export async function exportDatabaseBackup(
        FROM category_budgets`
     );
     transactions = await db.getAllAsync<BackupTransactionRow>(
-      `SELECT id, name, type, amount, category_id, owner_id, invoice_id, group_id, installments_count, recurrence, active, notes, created_at, updated_at, deleted_at
+      `SELECT id, name, type, amount, template_amount, category_id, owner_id, invoice_id, group_id, installments_count, recurrence, active, notes, purchase_date, created_at, updated_at, deleted_at
        FROM transactions`
     );
     installments = await db.getAllAsync<BackupInstallmentRow>(
-      `SELECT id, transaction_id, number, amount, paid_amount, due_date, paid_at, status, created_at, updated_at, deleted_at
+      `SELECT id, transaction_id, number, amount, paid_amount, due_date, paid_at, status, override_name, override_category_id, override_category_set, override_owner_id, created_at, updated_at, deleted_at
        FROM installments`
+    );
+    installment_payments = await db.getAllAsync<BackupInstallmentPaymentRow>(
+      `SELECT id, installment_id, amount, paid_at, created_at, updated_at, deleted_at
+       FROM installment_payments`
     );
     investment_contributions =
       await db.getAllAsync<BackupInvestmentContributionRow>(
@@ -796,8 +1090,42 @@ export async function exportDatabaseBackup(
       category_budgets,
       transactions,
       installments,
+      installment_payments,
       investment_contributions,
     },
+  };
+}
+
+export function migrateBackupPayload(
+  payload: BackupPayloadV1,
+  targetSchemaVersion: number = MIGRATIONS.length,
+  migrationSteps: Record<
+    number,
+    BackupPayloadMigrationStep
+  > = BACKUP_SCHEMA_MIGRATIONS
+): BackupPayloadV1 {
+  if (payload.schemaVersion > targetSchemaVersion) {
+    validationError(
+      `Versão de schema do backup (v${payload.schemaVersion}) é maior que a suportada (v${targetSchemaVersion}).`
+    );
+  }
+
+  let currentTables = payload.data;
+  for (
+    let nextVersion = payload.schemaVersion + 1;
+    nextVersion <= targetSchemaVersion;
+    nextVersion += 1
+  ) {
+    const step = migrationSteps[nextVersion];
+    if (step) {
+      currentTables = step(currentTables);
+    }
+  }
+
+  return {
+    ...payload,
+    schemaVersion: targetSchemaVersion,
+    data: currentTables,
   };
 }
 
@@ -838,12 +1166,12 @@ export function parseAndValidateBackup(
     validationError("Versão de arquivo de backup não suportada.");
   }
 
-  const schemaVersion = assertInteger(
-    parsed.schemaVersion,
-    "schemaVersion",
-    1,
-    maxSupportedSchemaVersion
-  );
+  const schemaVersion = assertInteger(parsed.schemaVersion, "schemaVersion", 1);
+  if (schemaVersion > maxSupportedSchemaVersion) {
+    validationError(
+      `Versão de schema do backup (v${schemaVersion}) é maior que a suportada (v${maxSupportedSchemaVersion}).`
+    );
+  }
 
   const exportedAt = assertIsoTimestamp(parsed.exportedAt, "exportedAt");
 
@@ -874,6 +1202,12 @@ export function parseAndValidateBackup(
     installments: assertTableArray(dataRecord, "installments").map(
       validateInstallmentRow
     ),
+    installment_payments:
+      schemaVersion < 5 && dataRecord.installment_payments === undefined
+        ? []
+        : assertTableArray(dataRecord, "installment_payments").map(
+            validateInstallmentPaymentRow
+          ),
     investment_contributions: assertTableArray(
       dataRecord,
       "investment_contributions"
@@ -882,14 +1216,27 @@ export function parseAndValidateBackup(
 
   validateReferentialIntegrity(tables);
 
-  return {
-    app: BACKUP_APP,
-    format: BACKUP_FORMAT,
-    backupVersion: BACKUP_VERSION,
-    schemaVersion,
-    exportedAt,
-    data: tables,
-  };
+  const migrated = migrateBackupPayload(
+    {
+      app: BACKUP_APP,
+      format: BACKUP_FORMAT,
+      backupVersion: BACKUP_VERSION,
+      schemaVersion,
+      exportedAt,
+      data: tables,
+    },
+    maxSupportedSchemaVersion
+  );
+
+  validatePaymentCacheConsistency(migrated.data);
+  for (const transaction of migrated.data.transactions) {
+    if (transaction.recurrence === 1 && transaction.template_amount === null) {
+      validationError(
+        `Lançamento recorrente ${transaction.id} sem template_amount.`
+      );
+    }
+  }
+  return migrated;
 }
 
 export async function restoreDatabaseBackup(
@@ -898,18 +1245,24 @@ export async function restoreDatabaseBackup(
   options?: RestoreBackupOptions
 ): Promise<RestoreBackupResult> {
   const currentSchemaVersion = await getDatabaseVersion(db);
-  if (payload.schemaVersion !== currentSchemaVersion) {
+  if (payload.schemaVersion > currentSchemaVersion) {
     validationError(
-      `Versão de schema incompatível para restauração: esperado v${currentSchemaVersion}, recebido v${payload.schemaVersion}.`
+      `Versão de schema incompatível para restauração: backup v${payload.schemaVersion} é mais recente que a versão atual v${currentSchemaVersion}.`
     );
   }
 
-  const { data } = payload;
+  const migratedPayload =
+    payload.schemaVersion < currentSchemaVersion
+      ? migrateBackupPayload(payload, currentSchemaVersion)
+      : payload;
+
+  const { data } = migratedPayload;
   let recurrence: EnsureRecurringInstallmentsResult | null = null;
 
   await db.withExclusiveTransactionAsync(async (txn) => {
     await txn.execAsync(`
       DELETE FROM investment_contributions;
+      DELETE FROM installment_payments;
       DELETE FROM installments;
       DELETE FROM transactions;
       DELETE FROM category_budgets;
@@ -1021,12 +1374,13 @@ export async function restoreDatabaseBackup(
 
     for (const row of data.transactions) {
       await txn.runAsync(
-        `INSERT INTO transactions (id, name, type, amount, category_id, owner_id, invoice_id, group_id, installments_count, recurrence, active, notes, created_at, updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO transactions (id, name, type, amount, template_amount, category_id, owner_id, invoice_id, group_id, installments_count, recurrence, active, notes, purchase_date, created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         row.id,
         row.name,
         row.type,
         row.amount,
+        row.template_amount,
         row.category_id,
         row.owner_id,
         row.invoice_id,
@@ -1035,6 +1389,7 @@ export async function restoreDatabaseBackup(
         row.recurrence,
         row.active,
         row.notes,
+        row.purchase_date,
         row.created_at,
         row.updated_at,
         row.deleted_at
@@ -1043,16 +1398,34 @@ export async function restoreDatabaseBackup(
 
     for (const row of data.installments) {
       await txn.runAsync(
-        `INSERT INTO installments (id, transaction_id, number, amount, paid_amount, due_date, paid_at, status, created_at, updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO installments (id, transaction_id, number, amount, paid_amount, due_date, paid_at, status, override_name, override_category_id, override_category_set, override_owner_id, created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         row.id,
         row.transaction_id,
         row.number,
         row.amount,
         row.paid_amount,
         row.due_date,
-        row.paid_at,
+        normalizePaidAtToLocalDate(row.paid_at),
         row.status,
+        row.override_name,
+        row.override_category_id,
+        row.override_category_set,
+        row.override_owner_id,
+        row.created_at,
+        row.updated_at,
+        row.deleted_at
+      );
+    }
+
+    for (const row of data.installment_payments) {
+      await txn.runAsync(
+        `INSERT INTO installment_payments (id, installment_id, amount, paid_at, created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        row.id,
+        row.installment_id,
+        row.amount,
+        row.paid_at,
         row.created_at,
         row.updated_at,
         row.deleted_at
@@ -1081,7 +1454,7 @@ export async function restoreDatabaseBackup(
   });
 
   return {
-    schemaVersion: payload.schemaVersion,
+    schemaVersion: migratedPayload.schemaVersion,
     restoredCounts: buildBackupCounts(data),
     recurrence: recurrence as unknown as EnsureRecurringInstallmentsResult,
   };

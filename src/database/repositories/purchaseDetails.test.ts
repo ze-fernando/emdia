@@ -36,6 +36,7 @@ describe("installment purchase details", () => {
     await registerInstallmentPayment(db, {
       installmentId: mine.installments[0].id,
       amount: 10.01,
+      paidAt: "2026-11-12",
     });
     const detail = await getInstallmentPurchaseDetail(db, mine.id);
     expect(detail).toMatchObject({
@@ -50,6 +51,13 @@ describe("installment purchase details", () => {
         { transactionId: other.id, ownerName: "Ana", amount: 80.01 },
       ],
     });
+    expect(detail!.paymentsByInstallment[mine.installments[0].id]).toEqual([
+      expect.objectContaining({
+        installmentId: mine.installments[0].id,
+        amount: 10.01,
+        paidAt: "2026-11-12",
+      }),
+    ]);
     expect(detail!.transaction.installments.map((item) => item.number)).toEqual(
       [1, 2, 3]
     );
@@ -67,11 +75,13 @@ describe("installment purchase details", () => {
       settledCount: 1,
       groupSettlement: null,
     });
-    await deleteTransaction(db, other.id);
+    await expect(deleteTransaction(db, other.id)).rejects.toThrow(
+      "Todas as parcelas já foram pagas. Estorne os pagamentos para excluir o lançamento."
+    );
     expect(
       (await getInstallmentPurchaseDetail(db, mine.id))!.shares
-    ).toHaveLength(1);
-    expect(await getInstallmentPurchaseDetail(db, other.id)).toBeNull();
+    ).toHaveLength(2);
+    expect(await getInstallmentPurchaseDetail(db, other.id)).not.toBeNull();
   });
 
   it("shows the full amount for independent purchases and handles missing owners", async () => {
@@ -96,5 +106,27 @@ describe("installment purchase details", () => {
       self.id
     );
     expect(await getInstallmentPurchaseDetail(db, purchase.id)).toBeNull();
+  });
+
+  it("usa a contagem de parcelas ativas depois de excluir as abertas (ZIO-74)", async () => {
+    const self = (await getSelfOwner(db))!;
+    const purchase = await createTransaction(db, {
+      name: "Geladeira",
+      type: "EXPENSE",
+      amount: 400,
+      ownerId: self.id,
+      installmentsCount: 4,
+      dueDate: "2026-12-01",
+    });
+    for (const installment of purchase.installments.slice(0, 2)) {
+      await settleInstallment(db, installment.id, { confirmed: true });
+    }
+    await deleteTransaction(db, purchase.id);
+
+    const detail = await getInstallmentPurchaseDetail(db, purchase.id);
+
+    expect(detail?.transaction.installmentsCount).toBe(2);
+    expect(detail?.settledCount).toBe(2);
+    expect(detail?.transaction.installments).toHaveLength(2);
   });
 });

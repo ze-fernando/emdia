@@ -1,7 +1,6 @@
 import { type JSX, type ReactNode } from "react";
 import {
   KeyboardAvoidingView,
-  Platform,
   ScrollView,
   type StyleProp,
   View,
@@ -15,6 +14,7 @@ import {
 import { createThemedStyles, useThemedStyles } from "../theme";
 import { layout, tabBarSpace } from "../../theme/layout";
 import { useIsWide } from "../../theme/breakpoints";
+import { useTabBarHeight } from "../../navigation/TabBarHeightContext";
 
 type ScreenContainerProps = {
   children: ReactNode;
@@ -39,10 +39,14 @@ export function ScreenContainer({
 }: ScreenContainerProps): JSX.Element {
   const insets = useSafeAreaInsets();
   const wide = useIsWide();
+  const tabBarHeight = useTabBarHeight();
   const styles = useThemedStyles(themedStyles);
   const bottomPadding =
-    insets.bottom +
-    (includeTabBarSpace && !wide ? tabBarSpace : layout.screenPadding);
+    includeTabBarSpace && !wide
+      ? tabBarHeight === null
+        ? insets.bottom + tabBarSpace
+        : tabBarHeight + layout.tabBarGap
+      : insets.bottom + layout.screenPadding;
 
   return (
     <SafeAreaView
@@ -52,7 +56,7 @@ export function ScreenContainer({
     >
       <KeyboardAvoidingView
         style={styles.keyboardAvoiding}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        behavior="height"
         keyboardVerticalOffset={keyboardVerticalOffset}
         testID="screen-container-kav"
       >

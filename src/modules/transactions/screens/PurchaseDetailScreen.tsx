@@ -16,6 +16,8 @@ import {
 import { formatFullDate } from "../../../shared/utils/format";
 import { useDatabase } from "../../../state/database";
 import { useMoney } from "../../../state/privacy";
+import { queryKeys } from "../../../shared/query/queryKeys";
+import { invalidateFinance } from "../../../shared/query/invalidateFinance";
 import { layout } from "../../../theme/layout";
 import {
   controlHeight,
@@ -28,6 +30,7 @@ import {
   type PaymentModalMode,
 } from "../components/PaymentModal";
 import { PurchasePaymentActions } from "../components/PurchasePaymentActions";
+import { formatDueDateLabel } from "../utils/transactionHelpers";
 
 type Props = {
   transactionId: string;
@@ -50,21 +53,11 @@ export function PurchaseDetailScreen({
     mode: PaymentModalMode;
   } | null>(null);
   const query = useQuery({
-    queryKey: ["transactions", "purchase-detail", transactionId],
+    queryKey: queryKeys.transactions.purchaseDetail(transactionId),
     queryFn: () => getInstallmentPurchaseDetail(db, transactionId),
   });
   const detail = query.data;
-  const refresh = () => {
-    for (const key of [
-      "transactions",
-      "monthly-summary",
-      "invoices",
-      "invoice-summary",
-      "categories",
-    ]) {
-      void client.invalidateQueries({ queryKey: [key] });
-    }
-  };
+  const refresh = () => invalidateFinance(client);
   const back = (
     <Pressable accessibilityRole="button" onPress={onBack} style={styles.back}>
       <Icon name="chevron-back" size={18} color={colors.accent} />
@@ -217,6 +210,7 @@ export function PurchaseDetailScreen({
         renderItem={({ item }) => {
           const paid = item.status === "PAID";
           const partial = item.paidAmount > 0 && !paid;
+          const payments = detail.paymentsByInstallment[item.id] ?? [];
           const status = paid
             ? income
               ? "Recebida"
@@ -237,10 +231,29 @@ export function PurchaseDetailScreen({
                 )}
               </Text>
               {partial && (
-                <Text style={styles.body}>
-                  {income ? "Recebido" : "Pago"}: {money(item.paidAmount)} ·
-                  Restante: {money(item.remainingAmount)}
-                </Text>
+                <>
+                  <Text style={styles.body}>
+                    {income ? "Recebido" : "Pago"}: {money(item.paidAmount)} ·
+                    Restante: {money(item.remainingAmount)}
+                  </Text>
+                  {payments.length > 0 && (
+                    <View
+                      style={styles.paymentsList}
+                      testID={`installment-payments-${item.number}`}
+                    >
+                      {payments.map((entry) => (
+                        <View key={entry.id} style={styles.paymentRow}>
+                          <Text style={styles.paymentMeta}>
+                            {formatDueDateLabel(entry.paidAt)}
+                          </Text>
+                          <Text style={styles.paymentAmount}>
+                            {money(entry.amount)}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  )}
+                </>
               )}
               <View style={styles.actions}>
                 {!paid && (
@@ -369,6 +382,26 @@ const themedStyles = createThemedStyles((colors) => ({
   amount: {
     ...typography.button,
     color: colors.text,
+    fontVariant: ["tabular-nums"],
+  },
+  paymentsList: {
+    marginTop: spacing.s4,
+    paddingTop: spacing.s6,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    gap: spacing.s4,
+  },
+  paymentRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: spacing.s10,
+  },
+  paymentMeta: { ...typography.meta, color: colors.textMuted },
+  paymentAmount: {
+    ...typography.meta,
+    color: colors.text,
+    fontWeight: "600",
     fontVariant: ["tabular-nums"],
   },
   actions: { flexDirection: "row", flexWrap: "wrap", gap: spacing.s12 },

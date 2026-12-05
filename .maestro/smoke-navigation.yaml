@@ -1,29 +1,88 @@
+# Navegação principal com banco vazio (primeiro uso).
 appId: app.zioncodes.emdia
 ---
-- launchApp
-- assertVisible: "Início"
-- tapOn: "Categorias"
+- launchApp:
+    clearState: true
+- assertVisible:
+    id: "home-screen"
+- assertVisible:
+    id: "home-first-use"
+- assertVisible: "Comece por aqui"
+- assertVisible:
+    id: "home-shortcut-transactions"
+- assertVisible:
+    id: "home-shortcut-invoices"
+- assertVisible:
+    id: "home-shortcut-recurrences"
+- tapOn:
+    id: "tab-categories"
 - assertVisible:
     id: "categories-screen"
+- assertVisible: "Nenhuma categoria cadastrada."
 - tapOn: "Nova categoria"
 - assertVisible: "Nome da categoria"
 - tapOn: "Cancelar"
-- tapOn: "Abrir menu de ações"
-- tapOn: "Novo lançamento"
-- assertVisible: "Dados da transação"
-- back
-- tapOn: "Abrir menu de ações"
-- tapOn: "Transações"
+- assertVisible: "Nova categoria"
+- tapOn:
+    id: "action-create-transaction"
+- assertNotVisible:
+    id: "action-menu"
+- assertVisible:
+    id: "transaction-form-modal"
+- assertVisible: "Passo 1 de 3"
+- tapOn: "Fechar"
 - assertVisible:
     id: "transactions-screen"
-- tapOn: "Abrir menu de ações"
-- tapOn: "Faturas"
+- assertNotVisible:
+    id: "add-transaction-button"
+- tapOn:
+    id: "transactions-back-button"
+- assertVisible:
+    id: "categories-screen"
+- tapOn:
+    id: "tab-home"
+- assertVisible:
+    id: "home-screen"
+- tapOn:
+    id: "home-shortcut-transactions"
+- assertVisible:
+    id: "transactions-screen"
+- assertVisible: "Transações"
+- assertNotVisible:
+    id: "add-transaction-button"
+- tapOn:
+    id: "transactions-back-button"
+- assertVisible:
+    id: "home-screen"
+- tapOn:
+    id: "home-shortcut-invoices"
 - assertVisible:
     id: "invoices-screen"
-- tapOn: "Responsáveis"
+- assertVisible: "Faturas"
+- tapOn:
+    id: "invoices-back-button"
+- assertVisible:
+    id: "home-screen"
+- tapOn:
+    id: "home-shortcut-recurrences"
+- assertVisible:
+    id: "recurrences-screen"
+- assertVisible: "Recorrências"
+- tapOn:
+    id: "recurrences-back-button"
+- assertVisible:
+    id: "home-screen"
+- tapOn:
+    id: "tab-responsibles"
 - assertVisible: "Novo responsável"
-- tapOn: "Configurações"
+- assertVisible: "Abrir extrato de Você"
+- tapOn:
+    id: "tab-settings"
 - assertVisible:
     id: "settings-screen"
-- tapOn: "Início"
-- assertVisible: "Início"
+- assertVisible: "Aparência"
+- tapOn:
+    id: "tab-home"
+- assertVisible:
+    id: "home-screen"
+- assertVisible: "Comece por aqui"

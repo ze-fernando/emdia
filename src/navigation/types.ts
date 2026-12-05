@@ -15,17 +15,20 @@ export type DashboardTransactions = {
 
 export type TabParamList = {
   Home: undefined;
-  Categories: undefined;
-  Responsibles: undefined;
   Transactions:
     { create?: boolean; dashboard?: DashboardTransactions } | undefined;
-  Invoices: undefined;
+  Invoices: { create?: boolean } | undefined;
   Recurrences: undefined;
+  Investments: undefined;
+  Categories: { create?: boolean } | undefined;
+  Create: undefined;
+  Responsibles: undefined;
   Settings: undefined;
 };
 
 export type RootStackParamList = {
   PurchaseDetail: { transactionId: string };
+  InvestmentDetail: { investmentId: string };
   Main: NavigatorScreenParams<TabParamList> | undefined;
 };
 

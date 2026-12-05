@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type JSX, useState } from "react";
+import { type JSX, useEffect, useState } from "react";
 import { ScrollView, TouchableOpacity, View } from "react-native";
 import {
   addMonthsToMonthKey,
@@ -9,6 +9,7 @@ import {
   type InvoiceMonthSummary,
   listInvoices,
 } from "../../../database";
+import { BackButton } from "../../../shared/components/BackButton";
 import { Icon } from "../../../shared/components/Icon";
 import { ScreenContainer } from "../../../shared/components/ScreenContainer";
 import { Text } from "../../../shared/components/Text";
@@ -29,6 +30,8 @@ import {
 } from "../../../theme/tokens";
 import { InvoiceFormModal } from "../components/InvoiceFormModal";
 import { InvoicePaymentModal } from "../components/InvoicePaymentModal";
+import { queryKeys } from "../../../shared/query/queryKeys";
+import { invalidateFinance } from "../../../shared/query/invalidateFinance";
 import {
   formatInvoiceDueDate,
   formatInvoiceMonthLabel,
@@ -45,7 +48,15 @@ function getInvoiceMonthStatus(
   return pendingAmount > 0 ? "Em aberto" : "Fatura paga";
 }
 
-export function InvoicesScreen(): JSX.Element {
+export function InvoicesScreen({
+  creating = false,
+  onCreateHandled,
+  onBack,
+}: {
+  creating?: boolean;
+  onCreateHandled?: () => void;
+  onBack?: () => void;
+}): JSX.Element {
   const colors = useColors();
   const styles = useThemedStyles(themedStyles);
   const db = useDatabase();
@@ -61,8 +72,21 @@ export function InvoicesScreen(): JSX.Element {
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
   const [paymentModalVisible, setPaymentModalVisible] = useState(false);
 
+  // Pedido de "novo cartão" vindo de outra tela: abre o formulário uma vez.
+  const [creatingSeen, setCreatingSeen] = useState(false);
+  if (creating !== creatingSeen) {
+    setCreatingSeen(creating);
+    if (creating) {
+      setEditingInvoice(null);
+      setFormModalVisible(true);
+    }
+  }
+  useEffect(() => {
+    if (creating) onCreateHandled?.();
+  }, [creating, onCreateHandled]);
+
   const invoicesQuery = useQuery<Invoice[]>({
-    queryKey: ["invoices", month],
+    queryKey: queryKeys.invoices.byMonth(month),
     queryFn: () => listInvoices(db, { month }),
   });
 
@@ -73,17 +97,16 @@ export function InvoicesScreen(): JSX.Element {
     null;
 
   const summaryQuery = useQuery<InvoiceMonthSummary>({
-    queryKey: ["invoice-summary", selectedInvoice?.id ?? null, month],
+    queryKey: queryKeys.invoiceSummary.detail(
+      selectedInvoice?.id ?? null,
+      month
+    ),
     enabled: Boolean(selectedInvoice),
     queryFn: () => getInvoiceMonthSummary(db, selectedInvoice!.id, month),
   });
 
-  const invalidateInvoiceData = (): void => {
-    void queryClient.invalidateQueries({ queryKey: ["invoices"] });
-    void queryClient.invalidateQueries({ queryKey: ["invoice-summary"] });
-    void queryClient.invalidateQueries({ queryKey: ["transactions"] });
-    void queryClient.invalidateQueries({ queryKey: ["monthly-summary"] });
-  };
+  const invalidateInvoiceData = (): Promise<void> =>
+    invalidateFinance(queryClient);
 
   const badgeStylesByTone: Record<
     InvoiceBadgeTone,
@@ -149,7 +172,19 @@ export function InvoicesScreen(): JSX.Element {
       invoice.limitAmount,
       invoice.usedLimit
     );
-    const isOverLimit = invoice.availableLimit < 0;
+    const hasConfiguredLimit = usagePercent !== null;
+    const barWidthPercent = Math.min(100, Math.max(0, usagePercent ?? 0));
+    const isOverLimit = hasConfiguredLimit && invoice.availableLimit < 0;
+    const showUsageIndicators = !isHidden && usagePercent !== null;
+    const excessAmountText =
+      showUsageIndicators && isOverLimit
+        ? formatMoney(Math.abs(invoice.availableLimit))
+        : null;
+    const limitStatusAccessibilityLabel = showUsageIndicators
+      ? excessAmountText !== null
+        ? `${usagePercent}% do limite utilizado. Limite excedido em ${excessAmountText}`
+        : `${usagePercent}% do limite utilizado`
+      : undefined;
     const summary = summaryQuery.isSuccess ? summaryQuery.data : undefined;
 
     const totalAmount = summary?.totalAmount ?? invoice.monthTotal;
@@ -202,14 +237,19 @@ export function InvoicesScreen(): JSX.Element {
           </View>
           <View style={styles.limitRow}>
             <View style={styles.limitMetric}>
-              <Text style={styles.metricLabel}>Pago</Text>
-              <Text style={[styles.metricValue, styles.metricSuccess]}>
+              <Text style={styles.metricLabel}>Pago neste mês</Text>
+              <Text
+                style={[styles.metricValue, styles.metricSuccess]}
+                testID="invoice-month-paid"
+              >
                 {formatMoney(summary?.paidAmount ?? invoice.monthPaid)}
               </Text>
             </View>
             <View style={styles.limitMetric}>
               <Text style={styles.metricLabel}>Total lançado</Text>
-              <Text style={styles.metricValue}>{formatMoney(totalAmount)}</Text>
+              <Text style={styles.metricValue} testID="invoice-month-total">
+                {formatMoney(totalAmount)}
+              </Text>
             </View>
           </View>
 
@@ -245,17 +285,35 @@ export function InvoicesScreen(): JSX.Element {
             </TouchableOpacity>
           ) : null}
 
-          <View style={styles.limitSection}>
+          <View style={styles.limitSection} testID="invoice-limit-section">
+            <View style={styles.limitHeader}>
+              <Text style={styles.limitTitle}>Limite usado agora</Text>
+              {showUsageIndicators ? (
+                <Text
+                  style={[
+                    styles.limitPercentText,
+                    isOverLimit && styles.metricDanger,
+                  ]}
+                  accessibilityLabel={limitStatusAccessibilityLabel}
+                  testID="invoice-limit-percent"
+                >
+                  {`${usagePercent}% do limite utilizado`}
+                </Text>
+              ) : null}
+            </View>
+
             <View style={styles.limitRow}>
               <View style={styles.limitMetric}>
                 <Text style={styles.metricLabel}>Limite total</Text>
-                <Text style={styles.metricValue}>
-                  {formatMoney(invoice.limitAmount)}
+                <Text style={styles.metricValue} testID="invoice-total-limit">
+                  {isHidden || hasConfiguredLimit
+                    ? formatMoney(invoice.limitAmount)
+                    : "Limite não informado"}
                 </Text>
               </View>
               <View style={styles.limitMetric}>
                 <Text style={styles.metricLabel}>Usado</Text>
-                <Text style={styles.metricValue}>
+                <Text style={styles.metricValue} testID="invoice-used-limit">
                   {formatMoney(invoice.usedLimit)}
                 </Text>
               </View>
@@ -268,18 +326,27 @@ export function InvoicesScreen(): JSX.Element {
                   ]}
                   testID="invoice-available-limit"
                 >
-                  {formatMoney(invoice.availableLimit)}
+                  {isHidden || hasConfiguredLimit
+                    ? formatMoney(invoice.availableLimit)
+                    : "Disponível não calculado"}
                 </Text>
               </View>
             </View>
 
-            {!isHidden && (
-              <View style={styles.progressTrack}>
+            {showUsageIndicators ? (
+              <View
+                style={styles.progressTrack}
+                accessible
+                accessibilityRole="progressbar"
+                accessibilityLabel={limitStatusAccessibilityLabel}
+                accessibilityValue={{ min: 0, max: 100, now: barWidthPercent }}
+                testID="invoice-limit-progressbar"
+              >
                 <View
                   style={[
                     styles.progressFill,
                     {
-                      width: `${usagePercent}%`,
+                      width: `${barWidthPercent}%`,
                       backgroundColor: isOverLimit
                         ? colors.danger
                         : colors.accent,
@@ -288,12 +355,25 @@ export function InvoicesScreen(): JSX.Element {
                   testID="invoice-limit-progress"
                 />
               </View>
-            )}
-            {!isHidden && isOverLimit ? (
+            ) : null}
+            {excessAmountText !== null ? (
               <Text style={styles.overLimitText} testID="invoice-over-limit">
-                Limite excedido
+                {`Limite excedido em ${excessAmountText}`}
               </Text>
             ) : null}
+
+            <View style={styles.limitRulesBox} testID="invoice-limit-rules">
+              <Text style={styles.limitRuleText}>
+                Inclui parcelas pendentes de todos os meses
+              </Text>
+              <Text style={styles.limitRuleText}>
+                Pagamentos liberam limite na hora; estornar um pagamento volta a
+                consumi-lo
+              </Text>
+              <Text style={styles.limitRuleText}>
+                Receitas vinculadas não abatem o limite nem a fatura
+              </Text>
+            </View>
           </View>
         </View>
 
@@ -345,8 +425,13 @@ export function InvoicesScreen(): JSX.Element {
   return (
     <ScreenContainer scrollable testID="invoices-screen">
       <View style={styles.container}>
+        {onBack && (
+          <BackButton onPress={onBack} testID="invoices-back-button" />
+        )}
         <View style={styles.header}>
-          <Text style={styles.title}>Faturas</Text>
+          <Text accessibilityRole="header" style={styles.title}>
+            Faturas
+          </Text>
           <TouchableOpacity
             onPress={() => {
               setEditingInvoice(null);
@@ -508,6 +593,7 @@ export function InvoicesScreen(): JSX.Element {
         pendingAmount={summaryQuery.data?.pendingAmount ?? 0}
         onClose={() => setPaymentModalVisible(false)}
         onSuccess={invalidateInvoiceData}
+        onConflict={invalidateInvoiceData}
       />
     </ScreenContainer>
   );
@@ -687,6 +773,30 @@ const themedStyles = createThemedStyles((colors) => ({
     borderTopWidth: 1,
     borderTopColor: colors.border,
     gap: spacing.s10,
+  },
+  limitHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: spacing.s6,
+  },
+  limitTitle: {
+    ...typography.label,
+    color: colors.text,
+  },
+  limitPercentText: {
+    ...typography.meta,
+    color: colors.accent,
+    fontWeight: "600",
+  },
+  limitRulesBox: {
+    gap: spacing.s4,
+    paddingTop: spacing.s4,
+  },
+  limitRuleText: {
+    ...typography.meta,
+    color: colors.textMuted,
   },
   limitRow: {
     flexWrap: "wrap",

@@ -2,13 +2,8 @@ import DateTimePicker, {
   type DateTimePickerEvent,
 } from "@react-native-community/datetimepicker";
 import { type JSX, useState } from "react";
-import { Platform, TouchableOpacity, View } from "react-native";
-import {
-  createThemedStyles,
-  useColors,
-  useColorSchemeName,
-  useThemedStyles,
-} from "../theme";
+import { TouchableOpacity, View } from "react-native";
+import { createThemedStyles, useColors, useThemedStyles } from "../theme";
 import { formatFullDate } from "../utils/format";
 import {
   controlHeight,
@@ -18,7 +13,6 @@ import {
   typography,
 } from "../../theme/tokens";
 import { Icon } from "./Icon";
-import { ModalSheet } from "./ModalSheet";
 import { Text } from "./Text";
 
 type DateFieldProps = {
@@ -40,14 +34,11 @@ export function DateField({
   disabled = false,
   testID,
 }: DateFieldProps): JSX.Element {
-  const scheme = useColorSchemeName();
   const colors = useColors();
   const styles = useThemedStyles(themedStyles);
   const [isOpen, setIsOpen] = useState(false);
-  const [draftDate, setDraftDate] = useState(value);
 
   const handleOpen = (): void => {
-    setDraftDate(value);
     setIsOpen(true);
   };
 
@@ -64,24 +55,6 @@ export function DateField({
     }
   };
 
-  const handleIosChange = (
-    _event: DateTimePickerEvent,
-    selectedDate?: Date
-  ): void => {
-    if (selectedDate) {
-      setDraftDate(selectedDate);
-    }
-  };
-
-  const handleIosCancel = (): void => {
-    setIsOpen(false);
-  };
-
-  const handleIosConfirm = (): void => {
-    onChange(draftDate);
-    setIsOpen(false);
-  };
-
   return (
     <View style={styles.wrapper}>
       {label ? <Text style={styles.label}>{label}</Text> : null}
@@ -90,7 +63,9 @@ export function DateField({
         disabled={disabled}
         activeOpacity={opacity.pressed}
         accessibilityRole="button"
-        accessibilityLabel={label ?? "Selecionar data"}
+        accessibilityLabel={`${label ?? "Selecionar data"}: ${formatFullDate(value)}`}
+        accessibilityValue={{ text: formatFullDate(value) }}
+        accessibilityState={{ disabled }}
         testID={testID ?? "date-field-trigger"}
         style={[styles.trigger, disabled ? styles.disabled : undefined]}
       >
@@ -98,7 +73,7 @@ export function DateField({
         <Icon name="calendar-outline" size={20} color={colors.textMuted} />
       </TouchableOpacity>
 
-      {Platform.OS === "android" && isOpen ? (
+      {isOpen ? (
         <DateTimePicker
           value={value}
           mode="date"
@@ -107,46 +82,6 @@ export function DateField({
           maximumDate={maximumDate}
           onChange={handleAndroidChange}
         />
-      ) : null}
-
-      {Platform.OS === "ios" ? (
-        <ModalSheet
-          visible={isOpen}
-          onClose={handleIosCancel}
-          title={label ?? "Selecionar data"}
-          testID="date-field-ios-modal"
-        >
-          <DateTimePicker
-            value={draftDate}
-            mode="date"
-            display="spinner"
-            themeVariant={scheme}
-            textColor={colors.text}
-            minimumDate={minimumDate}
-            maximumDate={maximumDate}
-            onChange={handleIosChange}
-          />
-          <View style={styles.actions}>
-            <TouchableOpacity
-              onPress={handleIosCancel}
-              activeOpacity={opacity.pressed}
-              accessibilityRole="button"
-              testID="date-field-cancel"
-              style={styles.secondaryButton}
-            >
-              <Text style={styles.secondaryButtonText}>Cancelar</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={handleIosConfirm}
-              activeOpacity={opacity.pressed}
-              accessibilityRole="button"
-              testID="date-field-confirm"
-              style={styles.primaryButton}
-            >
-              <Text style={styles.primaryButtonText}>Concluir</Text>
-            </TouchableOpacity>
-          </View>
-        </ModalSheet>
       ) : null}
     </View>
   );
@@ -161,12 +96,13 @@ const themedStyles = createThemedStyles((colors) => ({
     color: colors.text,
   },
   trigger: {
-    height: controlHeight.input,
+    minHeight: controlHeight.input,
     borderRadius: radii.control,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: colors.borderStrong,
     backgroundColor: colors.surface,
     paddingHorizontal: spacing.s16,
+    paddingVertical: spacing.s10,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -175,38 +111,9 @@ const themedStyles = createThemedStyles((colors) => ({
   valueText: {
     ...typography.body,
     color: colors.text,
+    flexShrink: 1,
   },
   disabled: {
     opacity: opacity.disabled,
-  },
-  actions: {
-    flexDirection: "row",
-    gap: spacing.s12,
-  },
-  secondaryButton: {
-    flex: 1,
-    height: controlHeight.dialogButton,
-    borderRadius: radii.button,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surface,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  secondaryButtonText: {
-    ...typography.button,
-    color: colors.text,
-  },
-  primaryButton: {
-    flex: 1,
-    height: controlHeight.dialogButton,
-    borderRadius: radii.button,
-    backgroundColor: colors.primary,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  primaryButtonText: {
-    ...typography.button,
-    color: colors.textOnPrimary,
   },
 }));

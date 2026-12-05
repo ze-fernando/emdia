@@ -1,37 +1,123 @@
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useNavigation, type NavigationProp } from "@react-navigation/native";
 import { type ReactNode, useRef, useState } from "react";
-import { Pressable, RefreshControl, ScrollView, View } from "react-native";
-import type { TransactionListItem } from "../../../database";
+import {
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  View,
+  useWindowDimensions,
+} from "react-native";
+import {
+  DEFAULT_SELF_OWNER_NAME,
+  type TransactionListItem,
+} from "../../../database";
 import type { TabParamList } from "../../../navigation/types";
 import { ScreenContainer } from "../../../shared/components/ScreenContainer";
-import { Icon } from "../../../shared/components/Icon";
+import { Icon, type IconName } from "../../../shared/components/Icon";
 import { Text } from "../../../shared/components/Text";
 import {
   createThemedStyles,
   useColors,
   useThemedStyles,
 } from "../../../shared/theme";
-import { toMonthKey } from "../../../shared/utils/format";
+import { formatMonth, toMonthKey } from "../../../shared/utils/format";
 import { useProfile } from "../../../state/profile";
 import { useIsWide } from "../../../theme/breakpoints";
 import { layout } from "../../../theme/layout";
-import { typography } from "../../../theme/tokens";
+import {
+  controlHeight,
+  radii,
+  spacing,
+  typography,
+} from "../../../theme/tokens";
 import { HomeBalance } from "../components/HomeBalance";
 import { HomeBills } from "../components/HomeBills";
 import { HomeExpenses } from "../components/HomeExpenses";
 import { HomeGoal, HomeBudgets } from "../components/HomeGoalBudgets";
 import { HomeFilters } from "../components/HomeFilters";
+import { HomeFirstUse } from "../components/HomeFirstUse";
 import { useHomeDashboard } from "../useHomeDashboard";
 
-function headline(failed: boolean, overdue: number | undefined) {
+function headline(
+  failed: boolean,
+  data:
+    | {
+        overdue: number;
+        hasEntries: boolean;
+        firstUse: boolean;
+        isCurrentMonth: boolean;
+        monthName: string;
+      }
+    | undefined
+) {
   if (failed) return "Não foi possível carregar suas contas";
-  if (overdue === undefined) return "Carregando suas contas";
-  if (overdue === 0) return "Nenhuma conta atrasada, você está em dia";
+  if (data === undefined) return "Carregando suas contas";
+  if (data.firstUse) return "Vamos organizar suas contas";
+  const overdue = data.overdue;
+  if (overdue === 0) {
+    if (!data.hasEntries) return "Nenhum lançamento neste mês";
+    return data.isCurrentMonth
+      ? "Nenhuma conta atrasada, você está em dia"
+      : `Nenhuma conta atrasada em ${data.monthName}`;
+  }
+  if (!data.isCurrentMonth) {
+    return overdue === 1
+      ? `1 conta atrasada em ${data.monthName}`
+      : `${overdue} contas atrasadas em ${data.monthName}`;
+  }
   return overdue === 1
     ? "Você tem 1 conta atrasada"
     : `Você tem ${overdue} contas atrasadas`;
 }
+
+function goalFilterNotice(
+  hasCategoryFilter: boolean,
+  hasOwnerFilter: boolean
+): string | null {
+  if (hasCategoryFilter && hasOwnerFilter) {
+    return "Meta de gastos oculta enquanto há filtros ativos. Selecione Todas as categorias e Todos os responsáveis para acompanhar a meta mensal.";
+  }
+  if (hasCategoryFilter) {
+    return "Meta de gastos oculta enquanto o filtro de categoria está ativo. Selecione Todas para acompanhar a meta mensal.";
+  }
+  if (hasOwnerFilter) {
+    return "Meta de gastos oculta enquanto o filtro de responsável está ativo. Selecione Todos para acompanhar a meta mensal.";
+  }
+  return null;
+}
+
+const mobileShortcuts: {
+  route: "Transactions" | "Invoices" | "Recurrences" | "Investments";
+  label: string;
+  icon: IconName;
+  testID: string;
+}[] = [
+  {
+    route: "Transactions",
+    label: "Transações",
+    icon: "receipt-outline",
+    testID: "home-shortcut-transactions",
+  },
+  {
+    route: "Invoices",
+    label: "Faturas",
+    icon: "card-outline",
+    testID: "home-shortcut-invoices",
+  },
+  {
+    route: "Recurrences",
+    label: "Recorrências",
+    icon: "repeat",
+    testID: "home-shortcut-recurrences",
+  },
+  {
+    route: "Investments",
+    label: "Investimentos",
+    icon: "trending-up-outline",
+    testID: "home-shortcut-investments",
+  },
+];
 
 export function HomeScreen({ desktopAction }: { desktopAction?: ReactNode }) {
   const colors = useColors();
@@ -39,12 +125,21 @@ export function HomeScreen({ desktopAction }: { desktopAction?: ReactNode }) {
   const navigation = useNavigation<NavigationProp<TabParamList>>();
   const { profile } = useProfile();
   const wide = useIsWide();
+  const { fontScale } = useWindowDimensions();
+  const largeText = fontScale > 1.3;
   const insets = useSafeAreaInsets();
   const [month, setMonth] = useState(() => toMonthKey(new Date()));
   const [categoryId, setCategoryId] = useState<string | null>(null);
+  const [ownerFilter, setOwnerFilter] = useState<string | null>(null);
   const request = useRef(0);
-  const query = useHomeDashboard(month, categoryId);
+  const query = useHomeDashboard(month, categoryId, ownerFilter);
   const data = query.data;
+  const isCurrentMonth = month === toMonthKey(new Date());
+  const monthName = formatMonth(new Date(month + "-01T12:00:00"));
+  const firstUse = data !== undefined && !data.firstUse.hasTransaction;
+  const firstName = profile.name.trim().split(/\s+/)[0];
+  const greeting =
+    firstName === DEFAULT_SELF_OWNER_NAME ? "Olá" : "Olá, " + firstName;
   const refresh = () => {
     void query.refetch();
   };
@@ -59,6 +154,33 @@ export function HomeScreen({ desktopAction }: { desktopAction?: ReactNode }) {
         request: ++request.current,
       },
     });
+  const steps = data && [
+    {
+      id: "name" as const,
+      title: "Defina seu nome",
+      done: profile.name.trim() !== DEFAULT_SELF_OWNER_NAME,
+      onPress: () => navigation.navigate("Settings"),
+    },
+    {
+      id: "category" as const,
+      title: "Crie sua primeira categoria",
+      done: data.firstUse.hasCategory,
+      onPress: () => navigation.navigate("Categories", { create: true }),
+    },
+    {
+      id: "transaction" as const,
+      title: "Registre seu primeiro lançamento",
+      done: data.firstUse.hasTransaction,
+      onPress: create,
+    },
+    {
+      id: "card" as const,
+      title: "Adicione um cartão",
+      done: data.firstUse.hasInvoice,
+      optional: true,
+      onPress: () => navigation.navigate("Invoices", { create: true }),
+    },
+  ];
   const chart = data && (
     <HomeExpenses
       expenses={data.expenses}
@@ -68,20 +190,36 @@ export function HomeScreen({ desktopAction }: { desktopAction?: ReactNode }) {
     />
   );
   const budgets = data && <HomeBudgets summary={data.summary} />;
+  const notice =
+    data && goalFilterNotice(categoryId !== null, data.ownerId !== undefined);
   const primary = data && (
     <>
       <HomeBalance
         summary={data.summary}
         month={month}
-        ownerName={data.ownerName}
+        ownerLabel={data.ownerLabel}
       />
       <HomeBills
         bills={data.bills}
         month={month}
-        ownerName={data.ownerName}
+        ownerLabel={data.ownerLabel}
+        hasPreviousMonthsOverdue={data.summary.previousMonthsOverdueCount > 0}
         onOpen={open}
       />
-      {categoryId === null && <HomeGoal summary={data.summary} month={month} />}
+      {notice ? (
+        <View style={styles.message}>
+          <Text
+            testID="home-goal-filter-notice"
+            accessible
+            accessibilityRole="text"
+            style={styles.notice}
+          >
+            {notice}
+          </Text>
+        </View>
+      ) : (
+        <HomeGoal summary={data.summary} month={month} />
+      )}
     </>
   );
   const categories = data?.categories ?? [];
@@ -119,43 +257,88 @@ export function HomeScreen({ desktopAction }: { desktopAction?: ReactNode }) {
                 style={styles.title}
                 testID="home-greeting"
               >
-                Olá, {profile.name.trim().split(/\s+/)[0]}
+                {greeting}
               </Text>
               <Text style={styles.subtitle} testID="home-status">
-                {headline(query.isError, data?.summary.overdueCount)}
+                {headline(
+                  query.isError,
+                  data && {
+                    overdue:
+                      data.summary.overdueCount +
+                      data.summary.previousMonthsOverdueCount,
+                    hasEntries:
+                      data.summary.totals.incomeTotal > 0 ||
+                      data.summary.totals.expenseTotal > 0,
+                    firstUse,
+                    isCurrentMonth,
+                    monthName,
+                  }
+                )}
               </Text>
             </View>
-            {wide ? (
-              desktopAction
-            ) : (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Novo lançamento"
-                onPress={create}
-                style={styles.add}
-              >
-                <Icon name="add" size={26} color={colors.textOnPrimary} />
-              </Pressable>
-            )}
+            {desktopAction}
           </View>
-          <HomeFilters
-            wide={wide}
-            month={month}
-            months={data?.months ?? [month]}
-            categories={
-              showUncategorized
-                ? [
-                    ...categories,
-                    { id: "uncategorized", name: "Sem categoria" },
-                  ]
-                : categories
-            }
-            categoryId={categoryId}
-            onMonthChange={setMonth}
-            onCategoryChange={setCategoryId}
-          />
+          {!wide && (
+            <View style={styles.shortcuts} testID="home-shortcuts">
+              {mobileShortcuts.map((shortcut) => (
+                <Pressable
+                  key={shortcut.route}
+                  accessibilityRole="button"
+                  accessibilityLabel={shortcut.label}
+                  testID={shortcut.testID}
+                  onPress={() =>
+                    shortcut.route === "Transactions"
+                      ? navigation.navigate("Transactions", {
+                          create: false,
+                          dashboard: undefined,
+                        })
+                      : navigation.navigate(shortcut.route)
+                  }
+                  style={({ pressed }) => [
+                    styles.shortcut,
+                    largeText && styles.shortcutFull,
+                    pressed && styles.shortcutPressed,
+                  ]}
+                >
+                  <Icon name={shortcut.icon} size={18} color={colors.accent} />
+                  <Text
+                    numberOfLines={largeText ? 2 : 1}
+                    style={styles.shortcutLabel}
+                  >
+                    {shortcut.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          )}
+          {!firstUse && (
+            <HomeFilters
+              wide={wide}
+              month={month}
+              months={data?.months ?? [month]}
+              categories={
+                showUncategorized
+                  ? [
+                      ...categories,
+                      { id: "uncategorized", name: "Sem categoria" },
+                    ]
+                  : categories
+              }
+              categoryId={categoryId}
+              owners={data?.owners ?? []}
+              ownerId={data?.ownerId ?? null}
+              ownerLabel={data?.ownerLabel ?? "Todos"}
+              onOwnerChange={setOwnerFilter}
+              onMonthChange={setMonth}
+              onCategoryChange={setCategoryId}
+            />
+          )}
         </View>
-        {data ? (
+        {data && firstUse ? (
+          <View testID="home-summary" style={styles.column}>
+            <HomeFirstUse steps={steps!} />
+          </View>
+        ) : data ? (
           <View
             testID="home-summary"
             style={wide ? styles.board : styles.column}
@@ -218,13 +401,36 @@ const themedStyles = createThemedStyles((colors) => ({
   heading: { flex: 1 },
   title: { ...typography.headline, color: colors.text },
   subtitle: { ...typography.body, color: colors.textMuted, marginTop: 4 },
-  add: {
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    justifyContent: "center",
+  shortcuts: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.s10,
+    marginTop: spacing.s10,
+  },
+  shortcut: {
+    flexGrow: 1,
+    flexBasis: "45%",
+    minHeight: controlHeight.touch,
+    flexDirection: "row",
     alignItems: "center",
-    backgroundColor: colors.primary,
+    justifyContent: "flex-start",
+    gap: spacing.s10,
+    paddingVertical: spacing.s6,
+    paddingHorizontal: spacing.s12,
+    borderRadius: radii.button,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  shortcutFull: { flexBasis: "100%" },
+  shortcutPressed: {
+    backgroundColor: colors.accentMuted,
+    borderColor: colors.accent,
+  },
+  shortcutLabel: {
+    ...typography.label,
+    flexShrink: 1,
+    color: colors.text,
   },
   column: { gap: 12 },
   board: {
@@ -240,6 +446,7 @@ const themedStyles = createThemedStyles((colors) => ({
     borderColor: colors.border,
     backgroundColor: colors.surface,
   },
+  notice: { ...typography.body, color: colors.textMuted },
   retry: { alignSelf: "flex-start", minHeight: 44, justifyContent: "center" },
   retryLabel: { ...typography.label, color: colors.accent },
 }));

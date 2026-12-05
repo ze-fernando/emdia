@@ -8,6 +8,7 @@ import {
 } from "../../../database";
 import { Icon } from "../../../shared/components/Icon";
 import { ModalSheet } from "../../../shared/components/ModalSheet";
+import { MoneyInput } from "../../../shared/components/MoneyInput";
 import { Text } from "../../../shared/components/Text";
 import {
   createThemedStyles,
@@ -105,19 +106,8 @@ function InvoiceFormContent({
     if (trimmedLimit.length === 0) {
       resolvedLimit = isEditing && isHidden ? undefined : 0;
     } else {
-      const parsedLimit = parseAmount(trimmedLimit);
-      const limitCents = Number.isFinite(parsedLimit)
-        ? Math.round((parsedLimit + Number.EPSILON) * 100)
-        : -1;
-      if (
-        !Number.isFinite(parsedLimit) ||
-        limitCents < 0 ||
-        !Number.isSafeInteger(limitCents)
-      ) {
-        setErrorMessage("Informe um limite válido maior ou igual a zero.");
-        return;
-      }
-      resolvedLimit = parsedLimit;
+      // O MoneyInput só emite valores já válidos (centavos, limite máximo).
+      resolvedLimit = parseAmount(trimmedLimit);
     }
 
     const parsedDueDay = parseDayInput(dueDayInput);
@@ -192,6 +182,7 @@ function InvoiceFormContent({
           value={name}
           onChangeText={setName}
           placeholder="Ex.: Nubank, Itaú Black"
+          accessibilityLabel="Nome do cartão"
           placeholderTextColor={colors.placeholder}
           testID="invoice-name-input"
           style={styles.input}
@@ -200,17 +191,14 @@ function InvoiceFormContent({
 
       <View style={styles.fieldGroup}>
         <Text style={styles.label}>Limite (R$)</Text>
-        <TextInput
+        <MoneyInput
           value={limitInput}
-          onChangeText={setLimitInput}
-          keyboardType="decimal-pad"
+          onChangeValue={setLimitInput}
           placeholder={
             isEditing && isHidden ? "Deixe vazio para manter" : "0,00"
           }
-          placeholderTextColor={colors.placeholder}
-          secureTextEntry={isHidden}
+          accessibilityLabel="Limite (R$)"
           testID="invoice-limit-input"
-          style={styles.input}
         />
       </View>
 
@@ -223,6 +211,7 @@ function InvoiceFormContent({
             keyboardType="number-pad"
             maxLength={2}
             placeholder="Ex.: 10"
+            accessibilityLabel="Vencimento (dia)"
             placeholderTextColor={colors.placeholder}
             testID="invoice-due-day-input"
             style={styles.input}
@@ -230,13 +219,14 @@ function InvoiceFormContent({
         </View>
 
         <View style={styles.halfField}>
-          <Text style={styles.label}>Fechamento (opcional)</Text>
+          <Text style={styles.label}>Fechamento (dia, opcional)</Text>
           <TextInput
             value={closingDayInput}
             onChangeText={setClosingDayInput}
             keyboardType="number-pad"
             maxLength={2}
             placeholder="Ex.: 3"
+            accessibilityLabel="Fechamento (dia, opcional)"
             placeholderTextColor={colors.placeholder}
             testID="invoice-closing-day-input"
             style={styles.input}
@@ -290,7 +280,12 @@ function InvoiceFormContent({
       </View>
 
       {errorMessage ? (
-        <Text style={styles.errorText} testID="invoice-form-error">
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          style={styles.errorText}
+          testID="invoice-form-error"
+        >
           {errorMessage}
         </Text>
       ) : null}
@@ -388,7 +383,7 @@ const themedStyles = createThemedStyles((colors) => ({
     minHeight: controlHeight.input,
     borderRadius: radii.control,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: colors.borderStrong,
     backgroundColor: colors.background,
     paddingHorizontal: spacing.s12,
     color: colors.text,

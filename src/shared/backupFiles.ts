@@ -1,17 +1,29 @@
+import { bytesToHex, hexToBytes } from "@noble/ciphers/utils.js";
+import * as Crypto from "expo-crypto";
 import * as DocumentPicker from "expo-document-picker";
 import { Directory, File, Paths } from "expo-file-system";
+import * as SecureStore from "expo-secure-store";
 import * as Sharing from "expo-sharing";
 import * as SQLite from "expo-sqlite";
-import { Platform } from "react-native";
 import {
   exportDatabaseBackup,
   getUtf8ByteLength,
   MAX_BACKUP_FILE_SIZE_BYTES,
 } from "../database/backup";
+import {
+  encryptBackupJson,
+  encryptSafetyBackupJson,
+  SAFETY_BACKUP_KEY_BYTES,
+} from "../database/backupCrypto";
 import { DatabaseError } from "../database/errors";
 
+export const SAFETY_BACKUP_KEY_STORAGE_KEY = "emdia_safety_backup_key_v1";
+export const SAFETY_BACKUP_DIRECTORY_NAME = "safety-backups";
+
 const MAX_SAFETY_BACKUPS = 3;
-const SAFETY_BACKUP_FILE_REGEX = /^emdia-safety-.*\.json$/;
+const SAFETY_BACKUP_FILE_REGEX = /^emdia-safety-.*\.json\.enc$/;
+const LEGACY_SAFETY_BACKUP_FILE_REGEX = /^emdia-safety-.*\.json$/;
+const SAFETY_BACKUP_KEY_REGEX = /^[0-9a-f]{64}$/;
 
 export interface ExportBackupFileResult {
   fileName: string;
@@ -58,31 +70,98 @@ function isCacheUri(uri: string): boolean {
   return uri.startsWith(`${cacheBase}/`) && !uri.startsWith(safetyPrefix);
 }
 
-function pruneOldSafetyBackups(safetyDir: Directory): void {
-  const safetyFiles = safetyDir
+function listSafetyBackupFiles(safetyDir: Directory, pattern: RegExp): File[] {
+  return safetyDir
     .list()
     .filter(
       (entry): entry is File =>
-        entry instanceof File && SAFETY_BACKUP_FILE_REGEX.test(entry.name)
-    )
-    .sort((a, b) => b.name.localeCompare(a.name));
+        entry instanceof File && pattern.test(entry.name)
+    );
+}
+
+function deleteLegacySafetyBackups(safetyDir: Directory): void {
+  for (const legacy of listSafetyBackupFiles(
+    safetyDir,
+    LEGACY_SAFETY_BACKUP_FILE_REGEX
+  )) {
+    safeDeleteFile(legacy);
+  }
+}
+
+export function purgeLegacySafetyBackups(): void {
+  try {
+    const safetyDir = new Directory(
+      Paths.document,
+      SAFETY_BACKUP_DIRECTORY_NAME
+    );
+    if (safetyDir.exists) {
+      deleteLegacySafetyBackups(safetyDir);
+    }
+  } catch {
+    console.warn("Não foi possível apagar as cópias de segurança antigas.");
+  }
+}
+
+function pruneOldSafetyBackups(safetyDir: Directory): void {
+  const safetyFiles = listSafetyBackupFiles(
+    safetyDir,
+    SAFETY_BACKUP_FILE_REGEX
+  ).sort((a, b) => b.name.localeCompare(a.name));
 
   for (const obsolete of safetyFiles.slice(MAX_SAFETY_BACKUPS)) {
     safeDeleteFile(obsolete);
   }
 }
 
+async function getOrCreateSafetyBackupKey(): Promise<Uint8Array> {
+  const stored = await SecureStore.getItemAsync(SAFETY_BACKUP_KEY_STORAGE_KEY);
+  if (stored !== null && SAFETY_BACKUP_KEY_REGEX.test(stored)) {
+    return hexToBytes(stored);
+  }
+  const key = Crypto.getRandomBytes(SAFETY_BACKUP_KEY_BYTES);
+  await SecureStore.setItemAsync(
+    SAFETY_BACKUP_KEY_STORAGE_KEY,
+    bytesToHex(key)
+  );
+  return key;
+}
+
+async function encryptSafetyBackupContent(
+  plaintextJson: string
+): Promise<string> {
+  const key = await getOrCreateSafetyBackupKey();
+  try {
+    return JSON.stringify(encryptSafetyBackupJson(plaintextJson, key));
+  } finally {
+    key.fill(0);
+  }
+}
+
+export interface ExportBackupFileOptions {
+  password?: string;
+}
+
 export async function exportBackupFile(
   db: SQLite.SQLiteDatabase,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options?: ExportBackupFileOptions
 ): Promise<ExportBackupFileResult> {
   const payload = await exportDatabaseBackup(db);
+  const plaintextJson = JSON.stringify(payload, null, 2);
+  const serialized =
+    options?.password !== undefined
+      ? JSON.stringify(
+          await encryptBackupJson(plaintextJson, options.password),
+          null,
+          2
+        )
+      : plaintextJson;
   const fileName = `emdia-backup-${formatTimestampForFileName(now)}.json`;
   const file = new File(Paths.cache, fileName);
 
   try {
     file.create({ intermediates: true, overwrite: true });
-    file.write(JSON.stringify(payload, null, 2));
+    file.write(serialized);
 
     const sharingAvailable = await Sharing.isAvailableAsync();
     if (!sharingAvailable) {
@@ -166,17 +245,23 @@ export async function createSafetyBackupFile(
   now: Date = new Date()
 ): Promise<SafetyBackupFileResult> {
   const payload = await exportDatabaseBackup(db);
-  const safetyBaseDir = Platform.OS === "ios" ? Paths.cache : Paths.document;
-  const safetyDir = new Directory(safetyBaseDir, "safety-backups");
+  const content = await encryptSafetyBackupContent(JSON.stringify(payload));
+  const safetyDir = new Directory(Paths.document, SAFETY_BACKUP_DIRECTORY_NAME);
   if (!safetyDir.exists) {
     safetyDir.create({ intermediates: true, idempotent: true });
   }
 
-  const fileName = `emdia-safety-${formatTimestampForFileName(now)}.json`;
+  const fileName = `emdia-safety-${formatTimestampForFileName(now)}.json.enc`;
   const file = new File(safetyDir, fileName);
-  file.create({ intermediates: true, overwrite: true });
-  file.write(JSON.stringify(payload, null, 2));
+  try {
+    file.create({ intermediates: true, overwrite: true });
+    file.write(content);
+  } catch (error) {
+    safeDeleteFile(file);
+    throw error;
+  }
 
+  deleteLegacySafetyBackups(safetyDir);
   pruneOldSafetyBackups(safetyDir);
 
   return {

@@ -1,23 +1,26 @@
-import { type JSX, useState } from "react";
-import { ScrollView, TextInput, TouchableOpacity, View } from "react-native";
+import { type JSX, useRef, useState } from "react";
+import { ScrollView, TouchableOpacity, View } from "react-native";
 import {
   registerInstallmentPayment,
-  revertInstallmentPayment,
+  revertInstallmentPaymentWithUndo,
   settleInstallment,
   toLocalDateKey,
   type TransactionListItem,
+  undoPaymentReversal,
 } from "../../../database";
 import { DateField } from "../../../shared/components/DateField";
 import { ModalSheet } from "../../../shared/components/ModalSheet";
+import { MoneyInput } from "../../../shared/components/MoneyInput";
 import { Text } from "../../../shared/components/Text";
+import { createThemedStyles, useThemedStyles } from "../../../shared/theme";
 import {
-  createThemedStyles,
-  useColors,
-  useThemedStyles,
-} from "../../../shared/theme";
-import { formatAmountInput, parseAmount } from "../../../shared/utils/format";
+  formatAmountInput,
+  INVALID_AMOUNT_FORMAT_MESSAGE,
+  parseAmount,
+} from "../../../shared/utils/format";
 import { useDatabase } from "../../../state/database";
 import { useMoney, usePrivacy } from "../../../state/privacy";
+import { useSnackbar, type SnackbarUndo } from "../../../state/snackbar";
 import {
   controlHeight,
   opacity,
@@ -49,6 +52,11 @@ export function PaymentModal({
   onClose,
   onSuccess,
 }: PaymentModalProps): JSX.Element {
+  const pendingSuccess = useRef<{
+    message: string;
+    undo?: SnackbarUndo;
+  } | null>(null);
+  const { showSuccess } = useSnackbar();
   const isIncome = item?.type === "INCOME";
   const title =
     mode === "revert"
@@ -61,6 +69,12 @@ export function PaymentModal({
     <ModalSheet
       visible={visible}
       onClose={onClose}
+      onDismiss={() => {
+        if (pendingSuccess.current) {
+          showSuccess(pendingSuccess.current);
+          pendingSuccess.current = null;
+        }
+      }}
       title={title}
       testID="payment-modal"
     >
@@ -70,6 +84,9 @@ export function PaymentModal({
           mode={mode}
           onClose={onClose}
           onSuccess={onSuccess}
+          onCommitted={(message, undo) => {
+            pendingSuccess.current = { message, undo };
+          }}
         />
       ) : null}
     </ModalSheet>
@@ -81,6 +98,7 @@ type PaymentModalContentProps = {
   mode: PaymentModalMode;
   onClose: () => void;
   onSuccess: () => void;
+  onCommitted: (message: string, undo?: SnackbarUndo) => void;
 };
 
 function PaymentModalContent({
@@ -88,8 +106,8 @@ function PaymentModalContent({
   mode,
   onClose,
   onSuccess,
+  onCommitted,
 }: PaymentModalContentProps): JSX.Element {
-  const colors = useColors();
   const styles = useThemedStyles(themedStyles);
   const db = useDatabase();
   const formatMoney = useMoney();
@@ -109,14 +127,13 @@ function PaymentModalContent({
 
   const handlePartialOrFullPayment = async (): Promise<void> => {
     const parsedAmount = parseAmount(amountInput);
-    const paymentCents = Number.isFinite(parsedAmount)
-      ? Math.round((parsedAmount + Number.EPSILON) * 100)
-      : 0;
-    if (
-      !Number.isFinite(parsedAmount) ||
-      paymentCents <= 0 ||
-      !Number.isSafeInteger(paymentCents)
-    ) {
+    if (!Number.isFinite(parsedAmount)) {
+      setErrorMessage(INVALID_AMOUNT_FORMAT_MESSAGE);
+      return;
+    }
+
+    const paymentCents = Math.round((parsedAmount + Number.EPSILON) * 100);
+    if (paymentCents <= 0 || !Number.isSafeInteger(paymentCents)) {
       setErrorMessage("Informe um valor válido maior que zero.");
       return;
     }
@@ -138,6 +155,7 @@ function PaymentModalContent({
         amount: parsedAmount,
         paidAt: toLocalDateKey(paidAt),
       });
+      onCommitted(isIncome ? "Recebimento registrado" : "Pagamento registrado");
       onSuccess();
       onClose();
     } catch (error) {
@@ -158,6 +176,7 @@ function PaymentModalContent({
         confirmed: true,
         paidAt: toLocalDateKey(paidAt),
       });
+      onCommitted(isIncome ? "Recebimento registrado" : "Pagamento registrado");
       onSuccess();
       onClose();
     } catch (error) {
@@ -174,8 +193,16 @@ function PaymentModalContent({
     setIsSubmitting(true);
 
     try {
-      await revertInstallmentPayment(db, item.installmentId, {
-        confirmed: true,
+      const { receipt } = await revertInstallmentPaymentWithUndo(
+        db,
+        item.installmentId,
+        {
+          confirmed: true,
+        }
+      );
+      onCommitted(isIncome ? "Recebimento estornado" : "Pagamento estornado", {
+        kind: "payment-reversal",
+        run: () => undoPaymentReversal(db, receipt),
       });
       onSuccess();
       onClose();
@@ -209,15 +236,11 @@ function PaymentModalContent({
           {mode !== "settle" && (
             <View style={styles.fieldGroup}>
               <Text style={styles.label}>Valor (R$)</Text>
-              <TextInput
-                secureTextEntry={isHidden}
+              <MoneyInput
                 value={amountInput}
-                onChangeText={setAmountInput}
-                keyboardType="decimal-pad"
-                placeholder="0,00"
-                placeholderTextColor={colors.placeholder}
+                onChangeValue={setAmountInput}
+                accessibilityLabel="Valor (R$)"
                 testID="payment-amount-input"
-                style={styles.input}
               />
             </View>
           )}
@@ -331,7 +354,12 @@ function PaymentModalContent({
       )}
 
       {errorMessage ? (
-        <Text style={styles.errorText} testID="payment-error">
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          style={styles.errorText}
+          testID="payment-error"
+        >
           {errorMessage}
         </Text>
       ) : null}
@@ -369,16 +397,6 @@ const themedStyles = createThemedStyles((colors) => ({
   label: {
     ...typography.label,
     color: colors.text,
-  },
-  input: {
-    minHeight: controlHeight.input,
-    borderRadius: radii.control,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.background,
-    paddingHorizontal: spacing.s12,
-    color: colors.text,
-    ...typography.body,
   },
   actionsColumn: {
     gap: spacing.s10,

@@ -10,16 +10,16 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "jest --coverage",
-    "eas:build:dev": "npx eas-cli build --profile development --platform all",
-    "eas:build:preview": "npx eas-cli build --profile preview --platform all",
+    "eas:build:dev": "npx eas-cli build --profile development --platform android",
+    "eas:build:preview": "npx eas-cli build --profile preview --platform android",
     "eas:build:prod": "npm run eas:build:prod:android",
     "eas:build:prod:android": "npx eas-cli build --profile production --platform android",
-    "eas:build:prod:ios": "npx eas-cli build --profile production --platform ios",
-    "eas:submit:android": "npx eas-cli submit --profile production --platform android",
-    "eas:submit:ios": "npx eas-cli submit --profile production --platform ios"
+    "eas:submit:android": "npx eas-cli submit --profile production --platform android"
   },
   "dependencies": {
     "@expo-google-fonts/manrope": "^0.4.3",
+    "@noble/ciphers": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
     "@react-native-community/datetimepicker": "9.1.0",
     "@react-navigation/bottom-tabs": "^7.18.18",
     "@react-navigation/native": "^7.3.18",
@@ -31,6 +31,8 @@
     "expo-file-system": "~57.0.7",
     "expo-font": "~57.0.4",
     "expo-local-authentication": "~57.0.3",
+    "expo-screen-capture": "~57.0.4",
+    "expo-secure-store": "~57.0.4",
     "expo-sharing": "~57.0.27",
     "expo-sqlite": "~57.0.7",
     "expo-status-bar": "~57.0.1",
@@ -53,5 +55,13 @@
     "test-renderer": "^1",
     "typescript": "~6.0.3"
   },
-  "private": true
+  "private": true,
+  "expo": {
+    "install": {
+      "exclude": [
+        "jest",
+        "@types/jest"
+      ]
+    }
+  }
 }

@@ -1,6 +1,10 @@
 import * as SQLite from "expo-sqlite";
 import { toMonthKey } from "../../shared/utils/format";
-import { addMonthsToMonthKey, assertMonthKey, toLocalDateKey } from "../dates";
+import { addMonthsToMonthKey, assertMonthKey } from "../dates";
+import {
+  effectiveCategoryFilterSql,
+  effectiveOccurrenceSql,
+} from "../effectiveOccurrence";
 import { DatabaseError } from "../errors";
 import { fromCents, toCents } from "../money";
 import { listTransactions, type TransactionListItem } from "./transactions";
@@ -53,6 +57,8 @@ export interface MonthlySummary {
   comparison: MonthlyComparison;
   overdueCount: number;
   overdueAmount: number;
+  previousMonthsOverdueCount: number;
+  previousMonthsOverdueAmount: number;
   toPayAmount: number;
   categoryBudgets: CategoryBudgetProgress[];
   goalAmount: number | null;
@@ -61,6 +67,11 @@ export interface MonthlySummary {
 interface OverdueRow {
   overdue_count: number;
   overdue_cents: number;
+}
+
+interface RealizedRow {
+  paid_income_cents: number;
+  paid_expense_cents: number;
 }
 
 interface CategoryBudgetRow {
@@ -105,6 +116,8 @@ async function assertActiveOwnerExists(
 
 type TransactionScope = { clause: string; params: string[] };
 
+const EFFECTIVE_SQL = effectiveOccurrenceSql("i", "t");
+
 function transactionScope(
   ownerId: string | null,
   categoryId?: string
@@ -112,14 +125,13 @@ function transactionScope(
   const clauses: string[] = [];
   const params: string[] = [];
   if (ownerId) {
-    clauses.push("AND t.owner_id = ?");
+    clauses.push(`AND (${EFFECTIVE_SQL.ownerId}) = ?`);
     params.push(ownerId);
   }
-  if (categoryId === "uncategorized") {
-    clauses.push("AND t.category_id IS NULL");
-  } else if (categoryId) {
-    clauses.push("AND t.category_id = ?");
-    params.push(categoryId);
+  if (categoryId) {
+    const categoryFilter = effectiveCategoryFilterSql(categoryId, "i", "t");
+    clauses.push(`AND ${categoryFilter.clause}`);
+    params.push(...categoryFilter.params);
   }
   return { clause: clauses.join(" "), params };
 }
@@ -127,18 +139,18 @@ function transactionScope(
 interface MonthAmountsInCents {
   income: number;
   expense: number;
-  paidIncome: number;
-  paidExpense: number;
-  pendingOutsideOverdue: number;
+  pendingExpense: number;
+  overdueCount: number;
+  overdueAmountCents: number;
   categoryExpenses: Map<string, number>;
 }
 
 function sumMonth(items: TransactionListItem[]): MonthAmountsInCents {
   let income = 0;
   let expense = 0;
-  let paidIncome = 0;
-  let paidExpense = 0;
-  let pendingOutsideOverdue = 0;
+  let pendingExpense = 0;
+  let overdueCount = 0;
+  let overdueAmountCents = 0;
   const categoryExpenses = new Map<string, number>();
 
   for (const item of items) {
@@ -146,37 +158,66 @@ function sumMonth(items: TransactionListItem[]): MonthAmountsInCents {
     const paid = toCents(item.paidAmount);
     if (item.type === "INCOME") {
       income += amount;
-      paidIncome += paid;
       continue;
     }
 
     expense += amount;
-    paidExpense += paid;
     if (item.categoryId) {
       const spent = categoryExpenses.get(item.categoryId) ?? 0;
       categoryExpenses.set(item.categoryId, spent + amount);
     }
-    if (item.status === "PENDING" && (item.isProjected || !item.isOverdue)) {
-      pendingOutsideOverdue += amount - paid;
+    if (item.status === "PENDING") {
+      const remaining = amount - paid;
+      pendingExpense += remaining;
+      if (!item.isProjected && item.isOverdue) {
+        overdueCount += 1;
+        overdueAmountCents += remaining;
+      }
     }
   }
 
   return {
     income,
     expense,
-    paidIncome,
-    paidExpense,
-    pendingOutsideOverdue,
+    pendingExpense,
+    overdueCount,
+    overdueAmountCents,
     categoryExpenses,
+  };
+}
+
+async function getRealizedTotalsForMonth(
+  db: SQLite.SQLiteDatabase,
+  month: string,
+  scope: TransactionScope
+): Promise<{ paidIncome: number; paidExpense: number }> {
+  const row = (await db.getFirstAsync<RealizedRow>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN t.type = 'INCOME' THEN ip.amount ELSE 0 END), 0) AS paid_income_cents,
+       COALESCE(SUM(CASE WHEN t.type = 'EXPENSE' THEN ip.amount ELSE 0 END), 0) AS paid_expense_cents
+     FROM installment_payments ip
+     INNER JOIN installments i ON i.id = ip.installment_id
+     INNER JOIN transactions t ON t.id = i.transaction_id
+     WHERE ip.deleted_at IS NULL
+       AND i.deleted_at IS NULL
+       AND t.deleted_at IS NULL
+       AND substr(ip.paid_at, 1, 7) = ?
+       ${scope.clause}`,
+    [month, ...scope.params]
+  ))!;
+
+  return {
+    paidIncome: row.paid_income_cents,
+    paidExpense: row.paid_expense_cents,
   };
 }
 
 async function getOverdueSummary(
   db: SQLite.SQLiteDatabase,
-  todayKey: string,
+  exclusiveCutoff: string,
   scope: TransactionScope
 ): Promise<{ overdueCount: number; overdueAmount: number }> {
-  const params: string[] = [todayKey];
+  const params: string[] = [exclusiveCutoff];
   params.push(...scope.params);
 
   const row = await db.getFirstAsync<OverdueRow>(
@@ -219,8 +260,7 @@ function getCategoryBudgets(
          ORDER BY cb.month DESC
          LIMIT 1
        ) AS budget_cents
-     FROM categories c
-     WHERE c.deleted_at IS NULL`,
+     FROM categories c`,
     month
   );
 }
@@ -303,20 +343,29 @@ export async function getMonthlySummaryWithTransactions(
 
   const scope = transactionScope(ownerId, options?.categoryId);
   const previousMonth = addMonthsToMonthKey(month, -1);
-  const todayKey = toLocalDateKey(referenceDate);
+  const isCurrentMonth = month === toMonthKey(referenceDate);
   const filter = {
     ownerId: options?.ownerId,
     categoryId: options?.categoryId,
     referenceDate,
   };
-  const [transactions, previousTransactions, overdue, budgetRows, goalAmount] =
-    await Promise.all([
-      listTransactions(db, { ...filter, month }),
-      listTransactions(db, { ...filter, month: previousMonth }),
-      getOverdueSummary(db, todayKey, scope),
-      getCategoryBudgets(db, month),
-      getEffectiveGoalAmount(db, month),
-    ]);
+  const [
+    transactions,
+    previousTransactions,
+    realized,
+    previousMonthsOverdue,
+    budgetRows,
+    goalAmount,
+  ] = await Promise.all([
+    listTransactions(db, { ...filter, month }),
+    listTransactions(db, { ...filter, month: previousMonth }),
+    getRealizedTotalsForMonth(db, month, scope),
+    isCurrentMonth
+      ? getOverdueSummary(db, `${month}-01`, scope)
+      : Promise.resolve({ overdueCount: 0, overdueAmount: 0 }),
+    getCategoryBudgets(db, month),
+    getEffectiveGoalAmount(db, month),
+  ]);
 
   const current = sumMonth(transactions);
   const previous = sumMonth(previousTransactions);
@@ -324,11 +373,9 @@ export async function getMonthlySummaryWithTransactions(
     budgetRows,
     current.categoryExpenses
   );
-  const toPayAmount = fromCents(
-    toCents(overdue.overdueAmount) + current.pendingOutsideOverdue
-  );
+  const toPayAmount = fromCents(current.pendingExpense);
   const cashFlowCents = current.income - current.expense;
-  const realizedCashFlowCents = current.paidIncome - current.paidExpense;
+  const realizedCashFlowCents = realized.paidIncome - realized.paidExpense;
 
   const prevCashFlowCents = previous.income - previous.expense;
 
@@ -343,8 +390,8 @@ export async function getMonthlySummaryWithTransactions(
       incomeTotal: fromCents(current.income),
       expenseTotal: fromCents(current.expense),
       cashFlow: fromCents(cashFlowCents),
-      paidIncomeTotal: fromCents(current.paidIncome),
-      paidExpenseTotal: fromCents(current.paidExpense),
+      paidIncomeTotal: fromCents(realized.paidIncome),
+      paidExpenseTotal: fromCents(realized.paidExpense),
       realizedCashFlow: fromCents(realizedCashFlowCents),
     },
     comparison: {
@@ -368,8 +415,10 @@ export async function getMonthlySummaryWithTransactions(
         prevCashFlowCents
       ),
     },
-    overdueCount: overdue.overdueCount,
-    overdueAmount: overdue.overdueAmount,
+    overdueCount: current.overdueCount,
+    overdueAmount: fromCents(current.overdueAmountCents),
+    previousMonthsOverdueCount: previousMonthsOverdue.overdueCount,
+    previousMonthsOverdueAmount: previousMonthsOverdue.overdueAmount,
     toPayAmount,
     categoryBudgets: options?.categoryId
       ? categoryBudgets.filter(
@@ -392,12 +441,52 @@ export async function getMonthlySummary(
 
 export function listSummaryMonths(
   db: SQLite.SQLiteDatabase,
-  ownerId: string
+  ownerId?: string
 ): Promise<{ month: string }[]> {
+  const ownerParam = ownerId ?? null;
   return db.getAllAsync<{ month: string }>(
     `SELECT DISTINCT substr(i.due_date, 1, 7) AS month
        FROM installments i JOIN transactions t ON t.id = i.transaction_id
-       WHERE t.owner_id = ? AND t.deleted_at IS NULL AND i.deleted_at IS NULL`,
-    ownerId
+       WHERE (? IS NULL OR (${EFFECTIVE_SQL.ownerId}) = ?)
+         AND t.deleted_at IS NULL AND i.deleted_at IS NULL
+     UNION
+     SELECT DISTINCT substr(ip.paid_at, 1, 7) AS month
+       FROM installment_payments ip
+       JOIN installments i ON i.id = ip.installment_id
+       JOIN transactions t ON t.id = i.transaction_id
+       WHERE (? IS NULL OR (${EFFECTIVE_SQL.ownerId}) = ?)
+         AND t.deleted_at IS NULL AND i.deleted_at IS NULL AND ip.deleted_at IS NULL`,
+    ownerParam,
+    ownerParam,
+    ownerParam,
+    ownerParam
   );
+}
+
+export interface FirstUseProgress {
+  hasCategory: boolean;
+  hasTransaction: boolean;
+  hasInvoice: boolean;
+}
+
+/** Progresso global (qualquer mês, sem filtros) usado no estado de primeiro uso. */
+export async function getFirstUseProgress(
+  db: SQLite.SQLiteDatabase
+): Promise<FirstUseProgress> {
+  const row = await db.getFirstAsync<{
+    categories: number;
+    transactions: number;
+    invoices: number;
+  }>(
+    `SELECT
+       EXISTS (SELECT 1 FROM categories WHERE deleted_at IS NULL) AS categories,
+       EXISTS (SELECT 1 FROM transactions WHERE deleted_at IS NULL) AS transactions,
+       EXISTS (SELECT 1 FROM invoices WHERE deleted_at IS NULL) AS invoices`
+  );
+
+  return {
+    hasCategory: row?.categories === 1,
+    hasTransaction: row?.transactions === 1,
+    hasInvoice: row?.invoices === 1,
+  };
 }

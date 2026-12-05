@@ -1,17 +1,25 @@
-import { type JSX, useState } from "react";
-import { ScrollView, TextInput, TouchableOpacity, View } from "react-native";
-import { type Invoice, payInvoice, toLocalDateKey } from "../../../database";
+import { type JSX, useRef, useState } from "react";
+import { ScrollView, TouchableOpacity, View } from "react-native";
+import {
+  type Invoice,
+  isDatabaseError,
+  payInvoice,
+  toLocalDateKey,
+} from "../../../database";
 import { DateField } from "../../../shared/components/DateField";
 import { ModalSheet } from "../../../shared/components/ModalSheet";
+import { MoneyInput } from "../../../shared/components/MoneyInput";
+import { AccessibleFinancialText } from "../../../shared/components/AccessibleFinancialText";
 import { Text } from "../../../shared/components/Text";
+import { createThemedStyles, useThemedStyles } from "../../../shared/theme";
 import {
-  createThemedStyles,
-  useColors,
-  useThemedStyles,
-} from "../../../shared/theme";
-import { formatAmountInput, parseAmount } from "../../../shared/utils/format";
+  formatAmountInput,
+  INVALID_AMOUNT_FORMAT_MESSAGE,
+  parseAmount,
+} from "../../../shared/utils/format";
 import { useDatabase } from "../../../state/database";
 import { useMoney, usePrivacy } from "../../../state/privacy";
+import { useSnackbar } from "../../../state/snackbar";
 import {
   controlHeight,
   opacity,
@@ -33,6 +41,7 @@ type InvoicePaymentModalProps = {
   pendingAmount: number;
   onClose: () => void;
   onSuccess: () => void;
+  onConflict?: () => void;
 };
 
 export function InvoicePaymentModal({
@@ -42,11 +51,20 @@ export function InvoicePaymentModal({
   pendingAmount,
   onClose,
   onSuccess,
+  onConflict,
 }: InvoicePaymentModalProps): JSX.Element {
+  const pendingSuccess = useRef(false);
+  const { showSuccess } = useSnackbar();
   return (
     <ModalSheet
       visible={visible}
       onClose={onClose}
+      onDismiss={() => {
+        if (pendingSuccess.current) {
+          showSuccess({ message: "Fatura paga" });
+          pendingSuccess.current = false;
+        }
+      }}
       title="Pagar fatura"
       testID="invoice-payment-modal"
     >
@@ -57,6 +75,10 @@ export function InvoicePaymentModal({
           pendingAmount={pendingAmount}
           onClose={onClose}
           onSuccess={onSuccess}
+          onCommitted={() => {
+            pendingSuccess.current = true;
+          }}
+          onConflict={onConflict}
         />
       ) : null}
     </ModalSheet>
@@ -69,6 +91,8 @@ type InvoicePaymentContentProps = {
   pendingAmount: number;
   onClose: () => void;
   onSuccess: () => void;
+  onCommitted: () => void;
+  onConflict?: () => void;
 };
 
 function InvoicePaymentContent({
@@ -77,14 +101,17 @@ function InvoicePaymentContent({
   pendingAmount,
   onClose,
   onSuccess,
+  onCommitted,
+  onConflict,
 }: InvoicePaymentContentProps): JSX.Element {
-  const colors = useColors();
   const styles = useThemedStyles(themedStyles);
   const db = useDatabase();
   const formatMoney = useMoney();
   const { isHidden } = usePrivacy();
 
   const [mode, setMode] = useState<InvoicePaymentMode>("full");
+  const [displayedPendingAmount, setDisplayedPendingAmount] =
+    useState(pendingAmount);
   const [amountInput, setAmountInput] = useState(() =>
     isHidden ? "" : formatAmountInput(pendingAmount)
   );
@@ -92,25 +119,29 @@ function InvoicePaymentContent({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const isSubmitDisabled =
+    isSubmitting || (mode === "full" && displayedPendingAmount <= 0);
+
   const handleSubmit = async (): Promise<void> => {
     let resolvedAmount: number | undefined;
 
     if (mode === "partial") {
       const parsedAmount = parseAmount(amountInput);
-      const paymentCents = Number.isFinite(parsedAmount)
-        ? Math.round((parsedAmount + Number.EPSILON) * 100)
-        : 0;
+      if (!Number.isFinite(parsedAmount)) {
+        setErrorMessage(INVALID_AMOUNT_FORMAT_MESSAGE);
+        return;
+      }
 
-      if (
-        !Number.isFinite(parsedAmount) ||
-        paymentCents <= 0 ||
-        !Number.isSafeInteger(paymentCents)
-      ) {
+      const paymentCents = Math.round((parsedAmount + Number.EPSILON) * 100);
+
+      if (paymentCents <= 0 || !Number.isSafeInteger(paymentCents)) {
         setErrorMessage("Informe um valor válido maior que zero.");
         return;
       }
 
-      const pendingCents = Math.round((pendingAmount + Number.EPSILON) * 100);
+      const pendingCents = Math.round(
+        (displayedPendingAmount + Number.EPSILON) * 100
+      );
       if (paymentCents > pendingCents) {
         setErrorMessage("O valor informado excede o saldo pendente da fatura.");
         return;
@@ -127,13 +158,45 @@ function InvoicePaymentContent({
         invoiceId: invoice.id,
         month,
         amount: resolvedAmount,
+        expectedPendingAmount:
+          mode === "full" ? displayedPendingAmount : undefined,
         paidAt: toLocalDateKey(paidAt),
       });
+      onCommitted();
       onSuccess();
       onClose();
     } catch (error) {
+      if (!isDatabaseError(error) || error.code !== "CONFLICT") {
+        setErrorMessage(
+          extractErrorMessage(error, "Não foi possível pagar a fatura.")
+        );
+        return;
+      }
+
+      onConflict?.();
+      const currentPending = error.data?.currentPendingAmount;
+      if (
+        typeof currentPending !== "number" ||
+        !Number.isFinite(currentPending)
+      ) {
+        setErrorMessage(
+          extractErrorMessage(error, "Não foi possível pagar a fatura.")
+        );
+        return;
+      }
+
+      setDisplayedPendingAmount(currentPending);
+      if (mode === "full" && !isHidden) {
+        setAmountInput(formatAmountInput(currentPending));
+      }
+
       setErrorMessage(
-        extractErrorMessage(error, "Não foi possível pagar a fatura.")
+        currentPending > 0
+          ? `O valor da fatura mudou para ${formatMoney(currentPending)}. Confira e confirme novamente.`
+          : extractErrorMessage(
+              error,
+              "Não há parcelas pendentes nesta fatura para o mês informado."
+            )
       );
     } finally {
       setIsSubmitting(false);
@@ -152,7 +215,7 @@ function InvoicePaymentContent({
           {invoice.name} • {formatInvoiceMonthLabel(month)}
         </Text>
         <Text style={styles.helperText} testID="invoice-payment-pending-label">
-          Saldo pendente: {formatMoney(pendingAmount)}
+          Saldo pendente: {formatMoney(displayedPendingAmount)}
         </Text>
       </View>
 
@@ -207,15 +270,11 @@ function InvoicePaymentContent({
       {mode === "partial" ? (
         <View style={styles.fieldGroup}>
           <Text style={styles.label}>Valor do pagamento (R$)</Text>
-          <TextInput
+          <MoneyInput
             value={amountInput}
-            onChangeText={setAmountInput}
-            keyboardType="decimal-pad"
-            placeholder="0,00"
-            placeholderTextColor={colors.placeholder}
-            secureTextEntry={isHidden}
+            onChangeValue={setAmountInput}
+            accessibilityLabel="Valor do pagamento (R$)"
             testID="invoice-payment-amount-input"
-            style={styles.input}
           />
         </View>
       ) : null}
@@ -228,7 +287,12 @@ function InvoicePaymentContent({
       />
 
       {errorMessage ? (
-        <Text style={styles.errorText} testID="invoice-payment-error">
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          style={styles.errorText}
+          testID="invoice-payment-error"
+        >
           {errorMessage}
         </Text>
       ) : null}
@@ -237,17 +301,27 @@ function InvoicePaymentContent({
         onPress={() => {
           void handleSubmit();
         }}
-        disabled={isSubmitting}
+        disabled={isSubmitDisabled}
         activeOpacity={opacity.pressed}
         accessibilityRole="button"
         testID="invoice-payment-submit-button"
-        style={styles.primaryButton}
+        style={[
+          styles.primaryButton,
+          isSubmitDisabled && styles.primaryButtonDisabled,
+        ]}
       >
-        <Text style={styles.primaryButtonText}>
+        <AccessibleFinancialText
+          style={styles.primaryButtonText}
+          accessibilityLabel={
+            mode === "full"
+              ? `Quitar ${formatMoney(displayedPendingAmount)}`
+              : "Registrar pagamento"
+          }
+        >
           {mode === "full"
-            ? `Quitar ${formatMoney(pendingAmount)}`
+            ? `Quitar ${formatMoney(displayedPendingAmount)}`
             : "Registrar pagamento"}
-        </Text>
+        </AccessibleFinancialText>
       </TouchableOpacity>
     </ScrollView>
   );
@@ -311,16 +385,6 @@ const themedStyles = createThemedStyles((colors) => ({
     ...typography.label,
     color: colors.text,
   },
-  input: {
-    minHeight: controlHeight.input,
-    borderRadius: radii.control,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.background,
-    paddingHorizontal: spacing.s12,
-    color: colors.text,
-    ...typography.body,
-  },
   primaryButton: {
     minHeight: controlHeight.dialogButton,
     borderRadius: radii.button,
@@ -328,6 +392,9 @@ const themedStyles = createThemedStyles((colors) => ({
     alignItems: "center",
     justifyContent: "center",
     paddingHorizontal: spacing.s12,
+  },
+  primaryButtonDisabled: {
+    opacity: opacity.disabled,
   },
   primaryButtonText: {
     ...typography.label,

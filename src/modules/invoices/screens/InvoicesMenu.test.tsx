@@ -20,8 +20,7 @@ it("creates, edits and settles the monthly invoice from the action menu", async 
   jest.mocked(SQLite.openDatabaseAsync).mockResolvedValueOnce(db);
   const app = await render(<App />);
   try {
-    await fireEvent.press(await screen.findByLabelText("Abrir menu de ações"));
-    await fireEvent.press(screen.getByRole("button", { name: "Faturas" }));
+    await fireEvent.press(await screen.findByTestId("home-shortcut-invoices"));
     await fireEvent.press(await screen.findByLabelText("Novo cartão"));
     await fireEvent.changeText(
       screen.getByTestId("invoice-name-input"),
@@ -29,7 +28,7 @@ it("creates, edits and settles the monthly invoice from the action menu", async 
     );
     await fireEvent.changeText(
       screen.getByTestId("invoice-limit-input"),
-      "700"
+      "70000"
     );
     await fireEvent.changeText(
       screen.getByTestId("invoice-due-day-input"),
@@ -66,7 +65,7 @@ it("creates, edits and settles the monthly invoice from the action menu", async 
     await fireEvent.press(screen.getByTestId("invoice-payment-mode-partial"));
     await fireEvent.changeText(
       screen.getByTestId("invoice-payment-amount-input"),
-      "35"
+      "3500"
     );
     await fireEvent.press(screen.getByTestId("invoice-payment-submit-button"));
     await waitFor(() =>

@@ -1,10 +1,15 @@
-import { type JSX, useRef, useState } from "react";
-import { Platform, ScrollView, TouchableOpacity, View } from "react-native";
+import { type JSX, useEffect, useRef, useState } from "react";
+import { ScrollView, TouchableOpacity, View } from "react-native";
 import {
   advanceRecurringInstallment,
-  deleteTransaction,
+  deleteTransactionWithUndo,
+  getTransactionDeletionSummary,
+  type InstallmentPayment,
+  listInstallmentPayments,
+  reactivateRecurrence,
   stopRecurrence,
   type TransactionListItem,
+  undoDeletion,
 } from "../../../database";
 import { Icon } from "../../../shared/components/Icon";
 import { ModalSheet } from "../../../shared/components/ModalSheet";
@@ -16,6 +21,7 @@ import {
 } from "../../../shared/theme";
 import { useDatabase } from "../../../state/database";
 import { useMoney } from "../../../state/privacy";
+import { useSnackbar, type SnackbarUndo } from "../../../state/snackbar";
 import {
   controlHeight,
   opacity,
@@ -52,22 +58,21 @@ export function TransactionActionsModal({
   onOpenPurchase,
   onMutated,
 }: TransactionActionsModalProps): JSX.Element {
-  const pendingAction = useRef<(() => void) | null>(null);
+  const pendingSuccess = useRef<{ message: string; undo: SnackbarUndo } | null>(
+    null
+  );
+  const { showSuccess } = useSnackbar();
   const afterDismiss = (): void => {
-    const action = pendingAction.current;
-    pendingAction.current = null;
-    action?.();
+    if (pendingSuccess.current) {
+      showSuccess(pendingSuccess.current);
+      pendingSuccess.current = null;
+    }
   };
   const openNext = (
     action: (next: TransactionListItem) => void,
     next: TransactionListItem
   ): void => {
-    if (Platform.OS === "ios") {
-      pendingAction.current = () => action(next);
-      onClose();
-    } else {
-      action(next);
-    }
+    action(next);
   };
   return (
     <ModalSheet
@@ -88,6 +93,9 @@ export function TransactionActionsModal({
             onOpenPurchase && ((next) => openNext(onOpenPurchase, next))
           }
           onMutated={onMutated}
+          onCommitted={(message, undo) => {
+            pendingSuccess.current = { message, undo };
+          }}
         />
       ) : null}
     </ModalSheet>
@@ -102,6 +110,7 @@ type TransactionActionsContentProps = {
   onEdit: (item: TransactionListItem) => void;
   onOpenPurchase?: (item: TransactionListItem) => void;
   onMutated: () => void;
+  onCommitted: (message: string, undo: SnackbarUndo) => void;
 };
 
 function TransactionActionsContent({
@@ -112,6 +121,7 @@ function TransactionActionsContent({
   onEdit,
   onOpenPurchase,
   onMutated,
+  onCommitted,
 }: TransactionActionsContentProps): JSX.Element {
   const colors = useColors();
   const styles = useThemedStyles(themedStyles);
@@ -121,6 +131,71 @@ function TransactionActionsContent({
   const [confirmAction, setConfirmAction] = useState<ConfirmActionType>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [payments, setPayments] = useState<InstallmentPayment[]>([]);
+  const [deletionSummary, setDeletionSummary] = useState<{
+    paidInstallments: number;
+    partiallyPaidInstallments: number;
+    unpaidInstallments: number;
+    totalInstallments: number;
+  } | null>(null);
+
+  const isPartial =
+    !item.isProjected && item.status !== "PAID" && item.paidAmount > 0;
+
+  useEffect(() => {
+    if (!isPartial) return;
+    let cancelled = false;
+    void listInstallmentPayments(db, item.installmentId).then(
+      (rows) => {
+        if (!cancelled) setPayments(rows);
+      },
+      () => {}
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [db, isPartial, item.installmentId, item.paidAmount]);
+
+  const getDeletionConfirmationMessage = (): string => {
+    const summary = deletionSummary!;
+    if (
+      summary.paidInstallments === 0 &&
+      summary.partiallyPaidInstallments === 0
+    ) {
+      return `Excluir "${item.name}"? O lançamento e suas ${summary.unpaidInstallments} parcelas serão removidos.`;
+    }
+    if (
+      summary.totalInstallments > 0 &&
+      summary.paidInstallments === summary.totalInstallments
+    ) {
+      return "Todas as parcelas já foram pagas. Estorne os pagamentos para excluir o lançamento.";
+    }
+
+    const partiallyPaidMessage = summary.partiallyPaidInstallments
+      ? ` e ${summary.partiallyPaidInstallments} com pagamento parcial`
+      : "";
+
+    return `${summary.paidInstallments} parcelas pagas${partiallyPaidMessage} serão mantidas no histórico. ${summary.unpaidInstallments} parcelas em aberto serão excluídas.`;
+  };
+
+  const handleRequestDeleteConfirmation = async (): Promise<void> => {
+    setErrorMessage(null);
+    setIsSubmitting(true);
+    try {
+      const summary = await getTransactionDeletionSummary(
+        db,
+        item.transactionId
+      );
+      setDeletionSummary(summary);
+      setConfirmAction("delete");
+    } catch (error) {
+      setErrorMessage(
+        extractErrorMessage(error, "Não foi possível verificar as parcelas.")
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
   const handleAdvanceRecurrence = async (): Promise<void> => {
     setErrorMessage(null);
@@ -159,12 +234,36 @@ function TransactionActionsContent({
     }
   };
 
+  const handleReactivateRecurrence = async (): Promise<void> => {
+    setErrorMessage(null);
+    setIsSubmitting(true);
+
+    try {
+      await reactivateRecurrence(db, item.transactionId);
+      onMutated();
+      onClose();
+    } catch (error) {
+      setErrorMessage(
+        extractErrorMessage(error, "Não foi possível reativar a recorrência.")
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleConfirmDelete = async (): Promise<void> => {
     setErrorMessage(null);
     setIsSubmitting(true);
 
     try {
-      await deleteTransaction(db, item.transactionId);
+      const receipt = await deleteTransactionWithUndo(db, item.transactionId);
+      onCommitted(
+        deletionSummary!.paidInstallments > 0 ||
+          deletionSummary!.partiallyPaidInstallments > 0
+          ? "Parcelas em aberto excluídas"
+          : "Lançamento excluído",
+        { kind: "deletion", run: () => undoDeletion(db, receipt) }
+      );
       onMutated();
       onClose();
     } catch (error) {
@@ -177,6 +276,7 @@ function TransactionActionsContent({
   };
 
   const badge = getTransactionStatusBadge(item);
+  const partialPayments = isPartial ? payments : [];
 
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.container}>
@@ -185,6 +285,7 @@ function TransactionActionsContent({
           ["Valor da parcela", formatMoney(item.amount)],
           ["Vencimento", formatDueDateLabel(item.dueDate)],
           ["Situação", badge.label],
+          ["Categoria", item.categoryName ?? "Sem categoria"],
         ].map(([label, value]) => (
           <View key={label} style={styles.summaryItem}>
             <Text style={styles.summaryLabel}>{label}</Text>
@@ -193,12 +294,32 @@ function TransactionActionsContent({
         ))}
       </View>
 
+      {partialPayments.length > 0 ? (
+        <View style={styles.paymentsBox} testID="actions-partial-payments">
+          <Text style={styles.paymentsTitle}>
+            {item.type === "INCOME"
+              ? "Recebimentos parciais"
+              : "Pagamentos parciais"}
+          </Text>
+          {partialPayments.map((entry) => (
+            <View key={entry.id} style={styles.paymentRow}>
+              <Text style={styles.paymentDate}>
+                {formatDueDateLabel(entry.paidAt)}
+              </Text>
+              <Text style={styles.paymentAmount}>
+                {formatMoney(entry.amount)}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+
       {confirmAction ? (
         <View style={styles.confirmBox} testID="actions-confirm-box">
           <Text style={styles.confirmText}>
             {confirmAction === "stop_recurrence"
               ? "Encerrar a recorrência? Parcelas futuras não serão mais geradas."
-              : `Excluir "${item.name}"? Esta ação removerá o lançamento e suas parcelas.`}
+              : getDeletionConfirmationMessage()}
           </Text>
           <View style={styles.row}>
             <TouchableOpacity
@@ -211,26 +332,32 @@ function TransactionActionsContent({
             >
               <Text style={styles.secondaryButtonText}>Voltar</Text>
             </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => {
-                if (confirmAction === "stop_recurrence") {
-                  void handleConfirmStopRecurrence();
-                } else {
-                  void handleConfirmDelete();
-                }
-              }}
-              disabled={isSubmitting}
-              activeOpacity={opacity.pressed}
-              accessibilityRole="button"
-              testID="actions-confirm-execute-button"
-              style={styles.dangerButton}
-            >
-              <Text style={styles.dangerButtonText}>
-                {confirmAction === "stop_recurrence"
-                  ? "Confirmar encerramento"
-                  : "Confirmar exclusão"}
-              </Text>
-            </TouchableOpacity>
+            {confirmAction === "stop_recurrence" ||
+            !deletionSummary ||
+            deletionSummary.totalInstallments === 0 ||
+            deletionSummary.paidInstallments <
+              deletionSummary.totalInstallments ? (
+              <TouchableOpacity
+                onPress={() => {
+                  if (confirmAction === "stop_recurrence") {
+                    void handleConfirmStopRecurrence();
+                  } else {
+                    void handleConfirmDelete();
+                  }
+                }}
+                disabled={isSubmitting}
+                activeOpacity={opacity.pressed}
+                accessibilityRole="button"
+                testID="actions-confirm-execute-button"
+                style={styles.dangerButton}
+              >
+                <Text style={styles.dangerButtonText}>
+                  {confirmAction === "stop_recurrence"
+                    ? "Confirmar encerramento"
+                    : "Confirmar exclusão"}
+                </Text>
+              </TouchableOpacity>
+            ) : null}
           </View>
         </View>
       ) : (
@@ -345,10 +472,24 @@ function TransactionActionsContent({
                 <Text style={styles.actionText}>Encerrar recorrência</Text>
               </TouchableOpacity>
             </>
+          ) : item.recurrence && !item.active ? (
+            <TouchableOpacity
+              onPress={() => {
+                void handleReactivateRecurrence();
+              }}
+              disabled={isSubmitting}
+              activeOpacity={opacity.pressed}
+              accessibilityRole="button"
+              testID="action-reactivate-recurrence-button"
+              style={styles.actionRow}
+            >
+              <Icon name="repeat" size={20} color={colors.accent} />
+              <Text style={styles.actionText}>Reativar recorrência</Text>
+            </TouchableOpacity>
           ) : null}
 
           <TouchableOpacity
-            onPress={() => setConfirmAction("delete")}
+            onPress={() => void handleRequestDeleteConfirmation()}
             disabled={isSubmitting}
             activeOpacity={opacity.pressed}
             accessibilityRole="button"
@@ -393,6 +534,34 @@ const themedStyles = createThemedStyles((colors) => ({
     fontSize: 15,
     color: colors.textOnPrimary,
     marginTop: 2,
+  },
+  paymentsBox: {
+    padding: spacing.s12,
+    borderRadius: radii.control,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    gap: spacing.s6,
+  },
+  paymentsTitle: {
+    ...typography.label,
+    color: colors.text,
+  },
+  paymentRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: spacing.s10,
+  },
+  paymentDate: {
+    ...typography.meta,
+    color: colors.textMuted,
+  },
+  paymentAmount: {
+    ...typography.meta,
+    color: colors.text,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
   },
   noticeBox: {
     flexDirection: "row",

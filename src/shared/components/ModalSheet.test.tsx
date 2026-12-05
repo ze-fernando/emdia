@@ -1,29 +1,9 @@
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
-import {
-  AccessibilityInfo,
-  Animated,
-  BackHandler,
-  Platform,
-  Text,
-} from "react-native";
+import { AccessibilityInfo, Animated, BackHandler, Text } from "react-native";
 import { ModalSheet } from "./ModalSheet";
 
 describe("ModalSheet", () => {
-  const originalOs = Platform.OS;
-
-  afterEach(() => {
-    Object.defineProperty(Platform, "OS", {
-      configurable: true,
-      value: originalOs,
-    });
-  });
-
   it("renders title, content and handles close actions on Android", async () => {
-    Object.defineProperty(Platform, "OS", {
-      configurable: true,
-      value: "android",
-    });
-
     let backCallback:
       Parameters<typeof BackHandler.addEventListener>[1] | null = null;
     const addSpy = jest
@@ -70,12 +50,7 @@ describe("ModalSheet", () => {
     addSpy.mockRestore();
   });
 
-  it("renders without title on iOS and uses padding behavior", async () => {
-    Object.defineProperty(Platform, "OS", {
-      configurable: true,
-      value: "ios",
-    });
-
+  it("renders without title", async () => {
     const onClose = jest.fn();
     await render(
       <ModalSheet visible onClose={onClose}>
@@ -86,6 +61,64 @@ describe("ModalSheet", () => {
     expect(screen.queryByTestId("modal-sheet-close")).toBeNull();
     expect(screen.getByText("Sem título")).toBeTruthy();
     expect(screen.getByTestId("modal-sheet-kav")).toBeTruthy();
+  });
+
+  it("fires onDismiss after a committed close on Android", async () => {
+    const onDismiss = jest.fn();
+    const view = await render(
+      <ModalSheet
+        visible
+        onClose={jest.fn()}
+        onDismiss={onDismiss}
+        testID="dismiss-sheet"
+      >
+        <Text>Conteúdo</Text>
+      </ModalSheet>
+    );
+    await view.rerender(
+      <ModalSheet
+        visible={false}
+        onClose={jest.fn()}
+        onDismiss={onDismiss}
+        testID="dismiss-sheet"
+      >
+        <Text>Conteúdo</Text>
+      </ModalSheet>
+    );
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards all close requests to requestClose when supplied", async () => {
+    let backCallback:
+      Parameters<typeof BackHandler.addEventListener>[1] | null = null;
+    const addSpy = jest
+      .spyOn(BackHandler, "addEventListener")
+      .mockImplementation((_eventName, callback) => {
+        backCallback = callback;
+        return { remove: jest.fn() };
+      });
+    const onClose = jest.fn();
+    const requestClose = jest.fn();
+    await render(
+      <ModalSheet
+        visible
+        onClose={onClose}
+        requestClose={requestClose}
+        title="Formulário"
+        testID="request-close-sheet"
+      >
+        <Text>Conteúdo</Text>
+      </ModalSheet>
+    );
+
+    await fireEvent.press(screen.getByTestId("modal-sheet-close"));
+    await fireEvent.press(screen.getByTestId("modal-sheet-backdrop"));
+    screen.getByTestId("request-close-sheet").props.onRequestClose();
+    expect(backCallback).not.toBeNull();
+    backCallback!({} as never);
+    expect(requestClose).toHaveBeenCalledTimes(4);
+    expect(onClose).not.toHaveBeenCalled();
+    addSpy.mockRestore();
   });
 
   it("animates only newly opened sheets and follows live motion preferences", async () => {

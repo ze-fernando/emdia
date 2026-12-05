@@ -16,6 +16,7 @@ export type Palette = {
   danger: string;
   dangerMuted: string;
   dangerSubtle: string;
+  dangerSolid: string;
   dangerOnPrimary: string;
   successOnPrimary: string;
   income: string;
@@ -60,6 +61,7 @@ const darkPalette: Palette = {
   danger: "#EF4444",
   dangerMuted: "rgba(239, 68, 68, 0.12)",
   dangerSubtle: "rgba(239, 68, 68, 0.18)",
+  dangerSolid: "#B91C1C",
   dangerOnPrimary: "#FCA5A5",
   successOnPrimary: "#9EDDB4",
   income: "#5FBF86",
@@ -102,6 +104,7 @@ const lightPalette: Palette = {
   danger: "#B91C1C",
   dangerMuted: "rgba(185, 28, 28, 0.10)",
   dangerSubtle: "rgba(239, 68, 68, 0.18)",
+  dangerSolid: "#B91C1C",
   dangerOnPrimary: "#FCA5A5",
   successOnPrimary: "#9EDDB4",
   income: "#2D7A4F",
@@ -132,6 +135,13 @@ export const palettes: Record<ColorScheme, Palette> = {
   light: lightPalette,
   dark: darkPalette,
 };
+
+export function getSwitchTrackColors(palette: Palette): {
+  false: string;
+  true: string;
+} {
+  return { false: palette.borderStrong, true: palette.accent };
+}
 
 export const chartColors = {
   series: ["#3987E5", "#D95926", "#199E70", "#C98500", "#D55181"],

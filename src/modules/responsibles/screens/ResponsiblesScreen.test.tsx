@@ -7,6 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react-native";
 import { createTestDatabase } from "../../../../tests/helpers/inMemorySqlite";
+import { expectFinanceInvalidated } from "../../../../tests/helpers/queryExpectations";
 import { createOwner, listOwners } from "../../../database/repositories/owners";
 import * as owners from "../../../database/repositories/owners";
 import { createTransaction } from "../../../database/repositories/transactions";
@@ -18,10 +19,8 @@ jest.mock("../../../state/privacy", () => ({
   useMoney: () => () => "R$ ••••",
 }));
 
-function openScreen() {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
+function openScreen(client = new QueryClient()) {
+  client.setDefaultOptions({ queries: { retry: false } });
   return render(
     <QueryClientProvider client={client}>
       <ResponsiblesScreen />
@@ -37,6 +36,7 @@ describe("ResponsiblesScreen", () => {
   let db: Awaited<ReturnType<typeof createTestDatabase>>;
 
   beforeEach(async () => {
+    jest.setSystemTime(new Date(2026, 10, 15, 12, 0, 0));
     db = await createTestDatabase();
     jest.mocked(useDatabase).mockReturnValue(db);
   });
@@ -68,15 +68,21 @@ describe("ResponsiblesScreen", () => {
       });
     await openScreen();
     await press("Tentar novamente");
-    await press("Abrir extrato de EU");
+    await press("Abrir extrato de Você");
     await press("Tentar novamente");
+    expect(
+      await screen.findByText(
+        "Nenhum lançamento para este responsável neste período."
+      )
+    ).toBeTruthy();
+    await fireEvent.press(await screen.findByRole("radio", { name: "Tudo" }));
     expect(await screen.findByText("Página 1 de 2")).toBeTruthy();
-    expect(screen.getByText(/ · Pendente$/)).toBeTruthy();
+    expect(screen.getByText(/ · A receber$/)).toBeTruthy();
     expect(screen.getByText(/Parcela .* de 2/)).toBeTruthy();
-    expect(screen.getByText("Receita · R$ ••••")).toBeTruthy();
+    expect(screen.getByText("Entrada · R$ ••••")).toBeTruthy();
     await press("Próxima");
     expect(await screen.findByText("Página 2 de 2")).toBeTruthy();
-    expect(screen.getByText(/ · Quitado$/)).toBeTruthy();
+    expect(screen.getByText(/ · Recebido$/)).toBeTruthy();
     await press("Anterior");
     expect(await screen.findByText("Página 1 de 2")).toBeTruthy();
   });
@@ -100,9 +106,11 @@ describe("ResponsiblesScreen", () => {
       await Promise.all([first, second]);
     });
     expect(await screen.findByLabelText("Salvando")).toBeTruthy();
-    await press("Abrir extrato de EU");
+    await press("Abrir extrato de Você");
     await press("Cancelar");
-    expect(screen.getByLabelText("Nome do responsável")).toBeTruthy();
+    expect(screen.getByLabelText("Nome do responsável")).toHaveStyle({
+      borderColor: "#7A8499",
+    });
     expect(save).toHaveBeenCalledTimes(1);
     await act(async () => fail(new Error("write")));
     expect(
@@ -116,12 +124,14 @@ describe("ResponsiblesScreen", () => {
 
   it("identifies self and persists create, rename and confirmed deletion across screen mounts", async () => {
     const first = await openScreen();
-    expect(await screen.findByText("Você")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Editar EU" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Excluir EU" })).toBeNull();
-    await press("Abrir extrato de EU");
+    expect(await screen.findAllByText("Você")).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Editar Você" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Excluir Você" })).toBeNull();
+    await press("Abrir extrato de Você");
     expect(
-      await screen.findByText("Nenhum lançamento para este responsável.")
+      await screen.findByText(
+        "Nenhum lançamento para este responsável neste período."
+      )
     ).toBeTruthy();
     await press("Fechar");
     await press("Novo responsável");
@@ -148,7 +158,7 @@ describe("ResponsiblesScreen", () => {
     await press("Excluir Beatriz");
     await press("Confirmar exclusão");
     await waitFor(() => expect(screen.queryByText("Beatriz")).toBeNull());
-    expect((await listOwners(db)).map((owner) => owner.name)).toEqual(["EU"]);
+    expect((await listOwners(db)).map((owner) => owner.name)).toEqual(["Você"]);
   });
 
   it("shows only the selected person's installments, masks amounts and explains deletion conflicts", async () => {
@@ -178,7 +188,7 @@ describe("ResponsiblesScreen", () => {
     await fireEvent.press(statementButton);
     expect(await screen.findByText("Livro")).toBeTruthy();
     expect(screen.queryByText("Café")).toBeNull();
-    expect(screen.getByText("Despesa · R$ ••••")).toBeTruthy();
+    expect(screen.getByText("Saída · R$ ••••")).toBeTruthy();
     await press("Fechar");
     let failDelete!: (reason: Error) => void;
     const pendingDelete = new Promise<void>((_, reject) => {
@@ -202,5 +212,18 @@ describe("ResponsiblesScreen", () => {
       )
     ).toBeTruthy();
     expect((await listOwners(db)).map((owner) => owner.id)).toContain(owner.id);
+  });
+
+  it("refreshes the home dashboard after changing responsibles", async () => {
+    const client = new QueryClient();
+    const invalidate = jest.spyOn(client, "invalidateQueries");
+    await openScreen(client);
+    await press("Novo responsável");
+    await fireEvent.changeText(
+      screen.getByLabelText("Nome do responsável"),
+      "Maria"
+    );
+    await press("Salvar");
+    await waitFor(() => expectFinanceInvalidated(invalidate));
   });
 });

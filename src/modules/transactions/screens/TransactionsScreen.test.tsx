@@ -19,8 +19,11 @@ import {
   type Owner,
   registerInstallmentPayment,
   revertInstallmentPayment,
+  revertInstallmentPaymentWithUndo,
   type TransactionListItem,
 } from "../../../database";
+import { expectFinanceInvalidated } from "../../../../tests/helpers/queryExpectations";
+import { queryKeys } from "../../../shared/query/queryKeys";
 import { useDatabase } from "../../../state/database";
 import { useMoney, usePrivacy } from "../../../state/privacy";
 import { TransactionsScreen } from "./TransactionsScreen";
@@ -38,6 +41,7 @@ jest.mock("../../../database", () => {
     deleteTransaction: jest.fn(),
     registerInstallmentPayment: jest.fn(),
     revertInstallmentPayment: jest.fn(),
+    revertInstallmentPaymentWithUndo: jest.fn(),
   };
 });
 jest.mock("../../../state/database", () => ({
@@ -46,6 +50,9 @@ jest.mock("../../../state/database", () => ({
 jest.mock("../../../state/privacy", () => ({
   useMoney: jest.fn(),
   usePrivacy: jest.fn(),
+}));
+jest.mock("../../../state/snackbar", () => ({
+  useSnackbar: () => ({ showSuccess: jest.fn(), clear: jest.fn() }),
 }));
 
 const mockListTransactions = jest.mocked(listTransactions);
@@ -56,6 +63,7 @@ const mockCreateTransaction = jest.mocked(createTransaction);
 const mockDeleteTransaction = jest.mocked(deleteTransaction);
 const mockRegisterPayment = jest.mocked(registerInstallmentPayment);
 const mockRevertPayment = jest.mocked(revertInstallmentPayment);
+const mockRevertPaymentWithUndo = jest.mocked(revertInstallmentPaymentWithUndo);
 const mockUseDatabase = jest.mocked(useDatabase);
 const mockUseMoney = jest.mocked(useMoney);
 const mockUsePrivacy = jest.mocked(usePrivacy);
@@ -68,6 +76,7 @@ const categories: Category[] = [
     color: "#3B82F6",
     budget: null,
     transactionsCount: 0,
+    budgetsEndingCount: 0,
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   },
@@ -129,6 +138,7 @@ function createItem(
     recurrence: false,
     active: true,
     notes: null,
+    purchaseDate: null,
     createdAt: "2026-11-01T00:00:00.000Z",
     updatedAt: "2026-11-01T00:00:00.000Z",
     ...overrides,
@@ -248,8 +258,8 @@ describe("TransactionsScreen", () => {
     expect(screen.getByText("Parcial")).toBeTruthy();
     expect(screen.getAllByText("Projetada")).toHaveLength(2);
     expect(
-      screen.getByLabelText("Quitar Mercado").props.accessibilityState.checked
-    ).toBe(false);
+      screen.getByLabelText("Quitar Mercado").props.accessibilityRole
+    ).toBe("button");
     expect(screen.getByText(/2\/6/)).toBeTruthy();
     expect(screen.getByText(/Recorrente/)).toBeTruthy();
 
@@ -349,11 +359,10 @@ describe("TransactionsScreen", () => {
       expect(screen.getByLabelText("Remover filtro " + label)).toBeTruthy();
     }
     await act(() => {
-      client.setQueryData(
-        ["owners"],
-        [{ ...owners[0], isSelf: false, name: "Ana" }]
-      );
-      client.setQueryData(["categories"], []);
+      client.setQueryData(queryKeys.owners.all(), [
+        { ...owners[0], isSelf: false, name: "Ana" },
+      ]);
+      client.setQueryData(queryKeys.categories.all(), []);
     });
     expect(await screen.findByLabelText("Remover filtro Ana")).toBeTruthy();
     await open();
@@ -362,7 +371,7 @@ describe("TransactionsScreen", () => {
     await pick("status", "all");
     await fireEvent.press(screen.getByTestId("filters-apply-button"));
     await act(() => {
-      client.setQueryData(["owners"], []);
+      client.setQueryData(queryKeys.owners.all(), []);
     });
     await screen.findByLabelText("Remover filtro Responsável");
     for (const label of [
@@ -389,9 +398,23 @@ describe("TransactionsScreen", () => {
     mockCreateTransaction.mockResolvedValue({} as never);
     mockRegisterPayment.mockResolvedValue({} as never);
     mockRevertPayment.mockResolvedValue({} as never);
+    mockRevertPaymentWithUndo.mockResolvedValue({
+      installment: {} as never,
+      receipt: {} as never,
+    });
     mockDeleteTransaction.mockResolvedValue(undefined);
 
     const queryClient = await renderScreen();
+    queryClient.setQueryData(queryKeys.invoices.byMonth("2026-11"), invoices);
+    queryClient.setQueryData(queryKeys.invoices.byMonth("2026-12"), invoices);
+    queryClient.setQueryData(
+      queryKeys.invoiceSummary.detail("inv-1", "2026-11"),
+      {}
+    );
+    queryClient.setQueryData(
+      queryKeys.invoiceSummary.detail("inv-1", "2026-12"),
+      {}
+    );
     const invalidateSpy = jest.spyOn(queryClient, "invalidateQueries");
 
     await waitFor(() => {
@@ -406,23 +429,14 @@ describe("TransactionsScreen", () => {
     await fireEvent.press(screen.getByTestId("tx-form-next-button"));
     await fireEvent.changeText(
       screen.getByTestId("tx-form-amount-input"),
-      "90"
+      "9000"
     );
     await fireEvent.press(screen.getByTestId("tx-form-next-button"));
     await fireEvent.press(screen.getByTestId("tx-form-save-button"));
 
-    await waitFor(() => {
-      expect(invalidateSpy).toHaveBeenCalledWith({
-        queryKey: ["transactions"],
-      });
-      expect(invalidateSpy).toHaveBeenCalledWith({
-        queryKey: ["monthly-summary"],
-      });
-      expect(invalidateSpy).toHaveBeenCalledWith({
-        queryKey: ["invoices"],
-      });
-    });
+    await waitFor(() => expectFinanceInvalidated(invalidateSpy));
 
+    invalidateSpy.mockClear();
     await fireEvent.press(screen.getByTestId("transaction-item-inst-pending"));
     await fireEvent.press(screen.getByTestId("action-pay-button"));
     await fireEvent.press(screen.getByTestId("payment-submit-button"));
@@ -430,14 +444,44 @@ describe("TransactionsScreen", () => {
     await waitFor(() => {
       expect(mockRegisterPayment).toHaveBeenCalledTimes(1);
     });
+    expectFinanceInvalidated(invalidateSpy);
+    for (const key of [
+      queryKeys.invoices.byMonth("2026-11"),
+      queryKeys.invoices.byMonth("2026-12"),
+      queryKeys.invoiceSummary.detail("inv-1", "2026-11"),
+      queryKeys.invoiceSummary.detail("inv-1", "2026-12"),
+    ]) {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    }
+
+    queryClient.setQueryData(queryKeys.invoices.byMonth("2026-11"), invoices);
+    queryClient.setQueryData(queryKeys.invoices.byMonth("2026-12"), invoices);
+    queryClient.setQueryData(
+      queryKeys.invoiceSummary.detail("inv-1", "2026-11"),
+      {}
+    );
+    queryClient.setQueryData(
+      queryKeys.invoiceSummary.detail("inv-1", "2026-12"),
+      {}
+    );
+    invalidateSpy.mockClear();
 
     await fireEvent.press(screen.getByTestId("transaction-item-inst-pending"));
     await fireEvent.press(screen.getByTestId("action-revert-button"));
     await fireEvent.press(screen.getByTestId("payment-confirm-revert-button"));
 
     await waitFor(() => {
-      expect(mockRevertPayment).toHaveBeenCalledTimes(1);
+      expect(mockRevertPaymentWithUndo).toHaveBeenCalledTimes(1);
     });
+    expectFinanceInvalidated(invalidateSpy);
+    for (const key of [
+      queryKeys.invoices.byMonth("2026-11"),
+      queryKeys.invoices.byMonth("2026-12"),
+      queryKeys.invoiceSummary.detail("inv-1", "2026-11"),
+      queryKeys.invoiceSummary.detail("inv-1", "2026-12"),
+    ]) {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    }
 
     await fireEvent.press(screen.getByTestId("transaction-item-inst-pending"));
     await fireEvent.press(screen.getByTestId("modal-sheet-close"));
@@ -446,5 +490,25 @@ describe("TransactionsScreen", () => {
     await fireEvent.press(screen.getByTestId("action-edit-button"));
     expect(screen.getByTestId("transaction-form-modal")).toBeTruthy();
     await fireEvent.press(screen.getByTestId("tx-form-cancel-button"));
+  });
+
+  it("renders back button and hides header create button when requested", async () => {
+    mockListTransactions.mockResolvedValue([]);
+    const onBack = jest.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await render(
+      <QueryClientProvider client={queryClient}>
+        <TransactionsScreen onBack={onBack} showCreateButton={false} />
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByTestId("transactions-empty")).toBeTruthy();
+    expect(screen.getByRole("header", { name: "Transações" })).toBeTruthy();
+    expect(screen.queryByTestId("add-transaction-button")).toBeNull();
+    await fireEvent.press(screen.getByRole("button", { name: "Voltar" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
   });
 });

@@ -19,9 +19,11 @@ const sampleStatement: OwnerStatement = {
     incomeTotal: 0,
     expenseTotal: 150,
     netTotal: -150,
-    pendingTotal: 150,
-    paidTotal: 0,
-    overdueTotal: 0,
+    incomePendingTotal: 0,
+    incomePaidTotal: 0,
+    expensePendingTotal: 150,
+    expensePaidTotal: 0,
+    expenseOverdueTotal: 0,
     totalCount: 1,
   },
 };
@@ -40,8 +42,8 @@ describe("shareOwnerStatementSummary", () => {
 
     expect(result).toBe("shared");
     expect(spy).toHaveBeenCalledWith({
-      title: "Resumo de Carlos",
-      message: expect.stringContaining("Resumo de Carlos (Maio/2026)"),
+      title: "Extrato de Carlos",
+      message: expect.stringContaining("Extrato de Carlos (Maio/2026)"),
     });
 
     spy.mockRestore();

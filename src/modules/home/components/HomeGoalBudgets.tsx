@@ -1,8 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { invalidateFinance } from "../../../shared/query/invalidateFinance";
 import { useState } from "react";
-import { Pressable, TextInput, View } from "react-native";
-import { setGoalForMonth, type MonthlySummary } from "../../../database";
+import { Pressable, TouchableOpacity, View } from "react-native";
+import {
+  removeGoalFromMonth,
+  setGoalForMonth,
+  type MonthlySummary,
+} from "../../../database";
 import { ModalSheet } from "../../../shared/components/ModalSheet";
+import { MoneyInput } from "../../../shared/components/MoneyInput";
 import { Text } from "../../../shared/components/Text";
 import {
   createThemedStyles,
@@ -12,11 +18,18 @@ import {
 import {
   formatAmountInput,
   formatMonthYear,
+  INVALID_AMOUNT_FORMAT_MESSAGE,
   parseAmount,
 } from "../../../shared/utils/format";
-import { fontFamily } from "../../../theme/tokens";
 import { useDatabase } from "../../../state/database";
 import { useMoney, usePrivacy } from "../../../state/privacy";
+import {
+  controlHeight,
+  opacity,
+  radii,
+  spacing,
+  typography,
+} from "../../../theme/tokens";
 
 function Progress({ percent }: { percent: number }) {
   const colors = useColors();
@@ -48,10 +61,10 @@ export function HomeGoal({
   month: string;
 }) {
   const styles = useThemedStyles(themedStyles);
-  const colors = useColors();
   const { isHidden } = usePrivacy();
   const money = useMoney();
   const [editing, setEditing] = useState(false);
+  const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [amount, setAmount] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -61,24 +74,51 @@ export function HomeGoal({
   const spent = summary.totals.expenseTotal;
   const percent = goal && goal > 0 ? Math.round((100 * spent) / goal) : 0;
   const [year, monthNumber] = month.split("-").map(Number);
+  const monthLabel = formatMonthYear(new Date(year, monthNumber - 1, 1));
   const open = () => {
     setAmount(goal && !isHidden ? formatAmountInput(goal) : "");
     setError("");
+    setConfirmingRemove(false);
     setEditing(true);
+  };
+  const close = () => {
+    if (saving) return;
+    setConfirmingRemove(false);
+    setEditing(false);
   };
   const save = async () => {
     const parsed = parseAmount(amount);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
+    if (!Number.isFinite(parsed)) {
+      setError(INVALID_AMOUNT_FORMAT_MESSAGE);
+      return;
+    }
+
+    if (parsed <= 0) {
       setError("Informe um valor maior que zero.");
       return;
     }
     setSaving(true);
     try {
       await setGoalForMonth(db, month, parsed);
-      await client.invalidateQueries({ queryKey: ["monthly-summary"] });
+      await invalidateFinance(client);
+      setConfirmingRemove(false);
       setEditing(false);
     } catch {
       setError("Não foi possível salvar a meta. Tente novamente.");
+    } finally {
+      setSaving(false);
+    }
+  };
+  const remove = async () => {
+    setSaving(true);
+    setError("");
+    try {
+      await removeGoalFromMonth(db, month);
+      await invalidateFinance(client);
+      setConfirmingRemove(false);
+      setEditing(false);
+    } catch {
+      setError("Não foi possível remover a meta. Tente novamente.");
     } finally {
       setSaving(false);
     }
@@ -129,39 +169,86 @@ export function HomeGoal({
           </Text>
         )}
       </Pressable>
-      <ModalSheet
-        visible={editing}
-        title="Meta de gastos"
-        onClose={() => setEditing(false)}
-      >
-        <Text style={styles.hint}>
-          Quanto você quer gastar no máximo por mês. Vale de{" "}
-          {formatMonthYear(new Date(year, monthNumber - 1, 1))} em diante, até
-          você mudar.
-        </Text>
-        <TextInput
-          accessibilityLabel="Valor da meta"
-          secureTextEntry={isHidden}
-          keyboardType="decimal-pad"
-          value={amount}
-          onChangeText={setAmount}
-          style={styles.input}
-          placeholder="0,00"
-          placeholderTextColor={colors.placeholder}
-        />
-        {!!error && (
-          <Text accessibilityRole="alert" style={styles.over}>
-            {error}
-          </Text>
+      <ModalSheet visible={editing} title="Meta de gastos" onClose={close}>
+        {confirmingRemove ? (
+          <View style={styles.confirmBox} testID="home-goal-remove-confirm-box">
+            <Text style={styles.confirmText}>
+              Remover a meta a partir de {monthLabel}? Os meses seguintes também
+              ficarão sem meta. Meses anteriores não mudam.
+            </Text>
+            {!!error && (
+              <Text accessibilityRole="alert" style={styles.over}>
+                {error}
+              </Text>
+            )}
+            <View style={styles.confirmActions}>
+              <TouchableOpacity
+                accessibilityRole="button"
+                activeOpacity={opacity.pressed}
+                disabled={saving}
+                onPress={() => {
+                  setConfirmingRemove(false);
+                  setError("");
+                }}
+                style={styles.secondaryButton}
+                testID="home-goal-cancel-remove-button"
+              >
+                <Text style={styles.secondaryButtonText}>Cancelar</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                accessibilityRole="button"
+                activeOpacity={opacity.pressed}
+                disabled={saving}
+                onPress={remove}
+                style={styles.dangerButton}
+                testID="home-goal-confirm-remove-button"
+              >
+                <Text style={styles.dangerButtonText}>Remover</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : (
+          <>
+            <Text style={styles.hint}>
+              Quanto você quer gastar no máximo por mês. Vale de {monthLabel} em
+              diante, até você mudar.
+            </Text>
+            <MoneyInput
+              accessibilityLabel="Valor da meta"
+              value={amount}
+              onChangeValue={setAmount}
+              testID="home-goal-input"
+            />
+            {!!error && (
+              <Text accessibilityRole="alert" style={styles.over}>
+                {error}
+              </Text>
+            )}
+            <Pressable
+              accessibilityRole="button"
+              disabled={saving}
+              onPress={save}
+              style={styles.save}
+            >
+              <Text style={styles.saveLabel}>Salvar meta</Text>
+            </Pressable>
+            {goal ? (
+              <TouchableOpacity
+                accessibilityRole="button"
+                activeOpacity={opacity.pressed}
+                disabled={saving}
+                onPress={() => {
+                  setError("");
+                  setConfirmingRemove(true);
+                }}
+                style={styles.dangerOutlineButton}
+                testID="home-goal-remove-button"
+              >
+                <Text style={styles.dangerOutlineText}>Remover meta</Text>
+              </TouchableOpacity>
+            ) : null}
+          </>
         )}
-        <Pressable
-          accessibilityRole="button"
-          disabled={saving}
-          onPress={save}
-          style={styles.save}
-        >
-          <Text style={styles.saveLabel}>Salvar meta</Text>
-        </Pressable>
       </ModalSheet>
     </>
   );
@@ -232,17 +319,6 @@ const themedStyles = createThemedStyles((colors) => ({
   over: { color: colors.danger },
   close: { color: colors.warning },
   budget: { marginTop: 14 },
-  input: {
-    fontFamily: fontFamily.text,
-    fontSize: 16,
-    color: colors.text,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    minHeight: 48,
-    marginVertical: 10,
-  },
   save: {
     backgroundColor: colors.primary,
     minHeight: 44,
@@ -252,4 +328,60 @@ const themedStyles = createThemedStyles((colors) => ({
     marginTop: 8,
   },
   saveLabel: { fontWeight: "700", color: colors.textOnPrimary },
+  confirmBox: {
+    padding: spacing.s12,
+    borderRadius: radii.control,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.background,
+    gap: spacing.s12,
+  },
+  confirmText: {
+    ...typography.body,
+    color: colors.text,
+  },
+  confirmActions: {
+    flexDirection: "row",
+    gap: spacing.s10,
+  },
+  secondaryButton: {
+    flex: 1,
+    minHeight: controlHeight.dialogButton,
+    borderRadius: radii.controlSm,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: spacing.s12,
+  },
+  secondaryButtonText: {
+    ...typography.label,
+    color: colors.text,
+  },
+  dangerButton: {
+    flex: 1,
+    minHeight: controlHeight.dialogButton,
+    borderRadius: radii.controlSm,
+    backgroundColor: colors.danger,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: spacing.s12,
+  },
+  dangerButtonText: {
+    ...typography.label,
+    color: colors.textOnPrimary,
+  },
+  dangerOutlineButton: {
+    minHeight: controlHeight.dialogButton,
+    borderRadius: radii.controlSm,
+    borderWidth: 1,
+    borderColor: colors.danger,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: spacing.s12,
+  },
+  dangerOutlineText: {
+    ...typography.label,
+    color: colors.danger,
+  },
 }));

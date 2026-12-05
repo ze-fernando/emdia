@@ -7,6 +7,7 @@ import {
   toLocalDateKey,
 } from "../dates";
 import { DatabaseError } from "../errors";
+import { effectiveOccurrenceSql } from "../effectiveOccurrence";
 import { fromCents } from "../money";
 import { generateUuid, nowIsoUtc } from "../utils";
 
@@ -60,13 +61,25 @@ export interface OwnerStatementItem {
   invoiceName: string | null;
 }
 
+/**
+ * Totais do extrato separados por tipo. Entradas (INCOME) e saídas (EXPENSE)
+ * nunca se misturam: pendente de uma entrada é "a receber", pago é
+ * "recebido". Atraso só existe para saídas, como na Início.
+ */
 export interface OwnerStatementTotals {
   incomeTotal: number;
   expenseTotal: number;
   netTotal: number;
-  pendingTotal: number;
-  paidTotal: number;
-  overdueTotal: number;
+  /** Entradas ainda não recebidas (saldo em aberto). */
+  incomePendingTotal: number;
+  /** Entradas já recebidas. */
+  incomePaidTotal: number;
+  /** Saídas ainda não pagas (saldo em aberto). */
+  expensePendingTotal: number;
+  /** Saídas já pagas. */
+  expensePaidTotal: number;
+  /** Saídas pendentes vencidas antes de hoje. */
+  expenseOverdueTotal: number;
   totalCount: number;
 }
 
@@ -83,6 +96,14 @@ export interface OwnerStatement {
 export interface BuildOwnerShareSummaryOptions {
   mode: "total" | "detailed";
   periodLabel: string;
+  type?: OwnerStatementTypeFilter;
+  formatMoney?: (value: number) => string;
+}
+
+export const MAX_SHARE_DETAIL_ITEMS = 200;
+
+export function ownerShareTitle(owner: Owner): string {
+  return owner.isSelf ? "Seu extrato" : `Extrato de ${owner.name}`;
 }
 
 interface OwnerRow {
@@ -113,9 +134,11 @@ interface StatementItemRow {
 interface StatementTotalsRow {
   income_total: number;
   expense_total: number;
-  pending_total: number;
-  paid_total: number;
-  overdue_total: number;
+  income_pending_total: number;
+  income_paid_total: number;
+  expense_pending_total: number;
+  expense_paid_total: number;
+  expense_overdue_total: number;
   total_count: number;
 }
 
@@ -289,18 +312,31 @@ export async function deleteOwner(
     if (existing.is_self === 1) {
       throw new DatabaseError(
         "FORBIDDEN",
-        'Não é possível excluir o responsável padrão "EU".'
+        'Não é possível excluir o responsável padrão "Você".'
       );
     }
 
-    const linkedRow = (await txn.getFirstAsync<{ total: number }>(
-      `SELECT COUNT(*) AS total
-       FROM transactions
-       WHERE owner_id = ? AND deleted_at IS NULL`,
+    const linkedRow = (await txn.getFirstAsync<{ has_linked: number }>(
+      `SELECT (
+         EXISTS (
+           SELECT 1
+           FROM transactions
+           WHERE owner_id = ? AND deleted_at IS NULL
+         )
+         OR EXISTS (
+           SELECT 1
+           FROM installments i
+           INNER JOIN transactions t ON t.id = i.transaction_id
+           WHERE i.override_owner_id = ?
+             AND i.deleted_at IS NULL
+             AND t.deleted_at IS NULL
+         )
+       ) AS has_linked`,
+      id,
       id
-    )) as { total: number };
+    )) as { has_linked: number };
 
-    if (linkedRow.total > 0) {
+    if (linkedRow.has_linked === 1) {
       throw new DatabaseError(
         "CONFLICT",
         "Não é possível excluir um responsável com lançamentos vinculados."
@@ -383,8 +419,9 @@ export async function getOwnerStatement(
   const todayKey = toLocalDateKey(referenceDate);
   const range = resolvePeriodRange(filter, referenceDate);
 
+  const effective = effectiveOccurrenceSql("i", "t");
   const whereClauses: string[] = [
-    "t.owner_id = ?",
+    `(${effective.ownerId}) = ?`,
     "t.deleted_at IS NULL",
     "i.deleted_at IS NULL",
   ];
@@ -414,9 +451,11 @@ export async function getOwnerStatement(
        COUNT(*) AS total_count,
        COALESCE(SUM(CASE WHEN t.type = 'INCOME' THEN i.amount ELSE 0 END), 0) AS income_total,
        COALESCE(SUM(CASE WHEN t.type = 'EXPENSE' THEN i.amount ELSE 0 END), 0) AS expense_total,
-       COALESCE(SUM(CASE WHEN i.status = 'PENDING' THEN i.amount - i.paid_amount ELSE 0 END), 0) AS pending_total,
-       COALESCE(SUM(i.paid_amount), 0) AS paid_total,
-       COALESCE(SUM(CASE WHEN i.status = 'PENDING' AND substr(i.due_date, 1, 10) < ? THEN i.amount - i.paid_amount ELSE 0 END), 0) AS overdue_total
+       COALESCE(SUM(CASE WHEN t.type = 'INCOME' AND i.status = 'PENDING' THEN i.amount - i.paid_amount ELSE 0 END), 0) AS income_pending_total,
+       COALESCE(SUM(CASE WHEN t.type = 'INCOME' THEN i.paid_amount ELSE 0 END), 0) AS income_paid_total,
+       COALESCE(SUM(CASE WHEN t.type = 'EXPENSE' AND i.status = 'PENDING' THEN i.amount - i.paid_amount ELSE 0 END), 0) AS expense_pending_total,
+       COALESCE(SUM(CASE WHEN t.type = 'EXPENSE' THEN i.paid_amount ELSE 0 END), 0) AS expense_paid_total,
+       COALESCE(SUM(CASE WHEN t.type = 'EXPENSE' AND i.status = 'PENDING' AND substr(i.due_date, 1, 10) < ? THEN i.amount - i.paid_amount ELSE 0 END), 0) AS expense_overdue_total
      FROM installments i
      INNER JOIN transactions t ON t.id = i.transaction_id
      WHERE ${whereSql}`,
@@ -429,7 +468,7 @@ export async function getOwnerStatement(
     `SELECT
        i.id AS installment_id,
        t.id AS transaction_id,
-       t.name AS transaction_name,
+       ${effective.name} AS transaction_name,
        t.type AS type,
        i.number AS number,
        t.installments_count AS installments_count,
@@ -439,14 +478,14 @@ export async function getOwnerStatement(
        i.paid_at AS paid_at,
        i.status AS status,
        CASE
-         WHEN i.status = 'PENDING' AND substr(i.due_date, 1, 10) < ? THEN 1
+         WHEN t.type = 'EXPENSE' AND i.status = 'PENDING' AND substr(i.due_date, 1, 10) < ? THEN 1
          ELSE 0
        END AS is_overdue,
        c.name AS category_name,
        inv.name AS invoice_name
      FROM installments i
      INNER JOIN transactions t ON t.id = i.transaction_id
-     LEFT JOIN categories c ON c.id = t.category_id AND c.deleted_at IS NULL
+     LEFT JOIN categories c ON c.id = (${effective.categoryId})
      LEFT JOIN invoices inv ON inv.id = t.invoice_id AND inv.deleted_at IS NULL
      WHERE ${whereSql}
      ORDER BY is_overdue DESC, i.due_date ASC, i.number ASC
@@ -488,9 +527,11 @@ export async function getOwnerStatement(
       incomeTotal: fromCents(totalsRow.income_total),
       expenseTotal: fromCents(totalsRow.expense_total),
       netTotal: fromCents(netCents),
-      pendingTotal: fromCents(totalsRow.pending_total),
-      paidTotal: fromCents(totalsRow.paid_total),
-      overdueTotal: fromCents(totalsRow.overdue_total),
+      incomePendingTotal: fromCents(totalsRow.income_pending_total),
+      incomePaidTotal: fromCents(totalsRow.income_paid_total),
+      expensePendingTotal: fromCents(totalsRow.expense_pending_total),
+      expensePaidTotal: fromCents(totalsRow.expense_paid_total),
+      expenseOverdueTotal: fromCents(totalsRow.expense_overdue_total),
       totalCount: totalsRow.total_count,
     },
   };
@@ -508,36 +549,49 @@ function getItemStatusLabel(item: OwnerStatementItem): string {
   return "Pendente";
 }
 
-function formatDayMonthFromDateKey(dueDate: string): string {
-  const [, month, day] = normalizeDateKey(dueDate).split("-");
-  return `${day}/${month}`;
+function formatDueDate(dueDate: string, withYear: boolean): string {
+  const [year, month, day] = normalizeDateKey(dueDate).split("-");
+  return withYear ? `${day}/${month}/${year}` : `${day}/${month}`;
+}
+
+function spansMultipleYears(items: OwnerStatementItem[]): boolean {
+  return (
+    new Set(items.map((item) => normalizeDateKey(item.dueDate).slice(0, 4)))
+      .size > 1
+  );
 }
 
 export function buildOwnerShareSummary(
   statement: OwnerStatement,
   options: BuildOwnerShareSummaryOptions
 ): string {
+  const formatMoney = options.formatMoney ?? formatCurrency;
   const lines: string[] = [
-    `Resumo de ${statement.owner.name} (${options.periodLabel})`,
+    `${ownerShareTitle(statement.owner)} (${options.periodLabel})`,
     "",
   ];
 
-  if (statement.totals.incomeTotal > 0) {
-    lines.push(`Receitas: ${formatCurrency(statement.totals.incomeTotal)}`);
+  const { totals } = statement;
+
+  if (totals.incomeTotal > 0) {
+    lines.push(`Entradas: ${formatMoney(totals.incomeTotal)}`);
+    lines.push(`  Recebido: ${formatMoney(totals.incomePaidTotal)}`);
+    lines.push(`  A receber: ${formatMoney(totals.incomePendingTotal)}`);
   }
 
-  if (statement.totals.expenseTotal > 0) {
-    lines.push(`Despesas: ${formatCurrency(statement.totals.expenseTotal)}`);
+  if (totals.expenseTotal > 0) {
+    lines.push(`Saídas: ${formatMoney(totals.expenseTotal)}`);
+    lines.push(`  Pago: ${formatMoney(totals.expensePaidTotal)}`);
+    lines.push(`  Pendente: ${formatMoney(totals.expensePendingTotal)}`);
+
+    if (totals.expenseOverdueTotal > 0) {
+      lines.push(`  Em atraso: ${formatMoney(totals.expenseOverdueTotal)}`);
+    }
   }
 
-  lines.push(`Pago: ${formatCurrency(statement.totals.paidTotal)}`);
-  lines.push(`Pendente: ${formatCurrency(statement.totals.pendingTotal)}`);
-
-  if (statement.totals.overdueTotal > 0) {
-    lines.push(`Em atraso: ${formatCurrency(statement.totals.overdueTotal)}`);
+  if (options.type === undefined) {
+    lines.push(`Saldo líquido: ${formatMoney(totals.netTotal)}`);
   }
-
-  lines.push(`Saldo líquido: ${formatCurrency(statement.totals.netTotal)}`);
 
   if (options.mode === "detailed") {
     lines.push("");
@@ -545,7 +599,9 @@ export function buildOwnerShareSummary(
       lines.push("Nenhum lançamento no período.");
     } else {
       lines.push("Lançamentos:");
-      for (const item of statement.items) {
+      const shown = statement.items.slice(0, MAX_SHARE_DETAIL_ITEMS);
+      const withYear = statement.period === "all" || spansMultipleYears(shown);
+      for (const item of shown) {
         const installmentLabel =
           item.installmentsCount > 1
             ? ` (${item.number}/${item.installmentsCount})`
@@ -553,7 +609,15 @@ export function buildOwnerShareSummary(
         const sign = item.type === "INCOME" ? "+" : "-";
         const statusLabel = getItemStatusLabel(item);
         lines.push(
-          `• ${formatDayMonthFromDateKey(item.dueDate)} - ${item.transactionName}${installmentLabel}: ${sign}${formatCurrency(item.amount)} (${statusLabel})`
+          `• ${formatDueDate(item.dueDate, withYear)} - ${item.transactionName}${installmentLabel}: ${sign}${formatMoney(item.amount)} (${statusLabel})`
+        );
+      }
+      const remaining = totals.totalCount - shown.length;
+      if (remaining > 0) {
+        lines.push(
+          remaining === 1
+            ? "… e mais 1 lançamento."
+            : `… e mais ${remaining} lançamentos.`
         );
       }
     }

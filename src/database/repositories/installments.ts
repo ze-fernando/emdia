@@ -2,14 +2,31 @@ import * as SQLite from "expo-sqlite";
 import {
   assertMonthKey,
   getMonthDateRange,
-  normalizeDateKey,
+  resolvePaidAt,
   toLocalDateKey,
 } from "../dates";
 import { DatabaseError } from "../errors";
+import { effectiveOccurrenceSql } from "../effectiveOccurrence";
 import { fromCents, toPositiveCents } from "../money";
-import { nowIsoUtc } from "../utils";
+import { generateUuid, nowIsoUtc } from "../utils";
+import { makeUndoReceipt, type UndoReceipt, type UndoSnapshot } from "./undo";
 
 export type InstallmentStatus = "PENDING" | "PAID";
+
+export interface InstallmentPayment {
+  id: string;
+  installmentId: string;
+  amount: number;
+  paidAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InstallmentPaymentCacheState {
+  paidAmountCents: number;
+  status: InstallmentStatus;
+  paidAt: string | null;
+}
 
 export interface Installment {
   id: string;
@@ -22,6 +39,9 @@ export interface Installment {
   paidAt: string | null;
   status: InstallmentStatus;
   isOverdue: boolean;
+  effectiveName: string;
+  effectiveCategoryId: string | null;
+  effectiveOwnerId: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -57,8 +77,127 @@ interface InstallmentRow {
   due_date: string;
   paid_at: string | null;
   status: InstallmentStatus;
+  effective_name: string;
+  effective_category_id: string | null;
+  effective_owner_id: string;
   created_at: string;
   updated_at: string;
+}
+
+const EFFECTIVE_SQL = effectiveOccurrenceSql("i", "t");
+
+interface InstallmentPaymentRow {
+  id: string;
+  installment_id: string;
+  amount: number;
+  paid_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapInstallmentPaymentRow(
+  row: InstallmentPaymentRow
+): InstallmentPayment {
+  return {
+    id: row.id,
+    installmentId: row.installment_id,
+    amount: fromCents(row.amount),
+    paidAt: row.paid_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function syncInstallmentPaymentCacheInTxn(
+  txn: SQLite.SQLiteDatabase,
+  installmentId: string,
+  timestamp: string
+): Promise<InstallmentPaymentCacheState> {
+  const aggregate = (await txn.getFirstAsync<{
+    installment_amount: number;
+    total_paid: number;
+    last_paid_at: string | null;
+  }>(
+    `SELECT
+       i.amount AS installment_amount,
+       COALESCE(SUM(ip.amount), 0) AS total_paid,
+       MAX(ip.paid_at) AS last_paid_at
+     FROM installments i
+     LEFT JOIN installment_payments ip
+       ON ip.installment_id = i.id AND ip.deleted_at IS NULL
+     WHERE i.id = ? AND i.deleted_at IS NULL
+     GROUP BY i.id`,
+    installmentId
+  ))!;
+
+  const paidAmountCents = aggregate.total_paid;
+  const isSettled = paidAmountCents >= aggregate.installment_amount;
+  const status: InstallmentStatus = isSettled ? "PAID" : "PENDING";
+  const paidAt = isSettled ? aggregate.last_paid_at : null;
+
+  await txn.runAsync(
+    `UPDATE installments
+     SET paid_amount = ?, status = ?, paid_at = ?, updated_at = ?
+     WHERE id = ? AND deleted_at IS NULL`,
+    paidAmountCents,
+    status,
+    paidAt,
+    timestamp,
+    installmentId
+  );
+
+  return { paidAmountCents, status, paidAt };
+}
+
+export async function recordInstallmentPaymentInTxn(
+  txn: SQLite.SQLiteDatabase,
+  input: {
+    installmentId: string;
+    amountCents: number;
+    paidAt: string;
+    timestamp: string;
+  }
+): Promise<InstallmentPaymentCacheState> {
+  await txn.runAsync(
+    `INSERT INTO installment_payments (
+       id,
+       installment_id,
+       amount,
+       paid_at,
+       created_at,
+       updated_at,
+       deleted_at
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+    generateUuid(),
+    input.installmentId,
+    input.amountCents,
+    input.paidAt,
+    input.timestamp,
+    input.timestamp
+  );
+
+  return syncInstallmentPaymentCacheInTxn(
+    txn,
+    input.installmentId,
+    input.timestamp
+  );
+}
+
+export async function voidInstallmentPaymentsInTxn(
+  txn: SQLite.SQLiteDatabase,
+  installmentId: string,
+  timestamp: string
+): Promise<InstallmentPaymentCacheState> {
+  await txn.runAsync(
+    `UPDATE installment_payments
+     SET deleted_at = ?, updated_at = ?
+     WHERE installment_id = ? AND deleted_at IS NULL`,
+    timestamp,
+    timestamp,
+    installmentId
+  );
+
+  return syncInstallmentPaymentCacheInTxn(txn, installmentId, timestamp);
 }
 
 function mapInstallmentRow(row: InstallmentRow, todayKey: string): Installment {
@@ -75,19 +214,12 @@ function mapInstallmentRow(row: InstallmentRow, todayKey: string): Installment {
     paidAt: row.paid_at,
     status: row.status,
     isOverdue: row.status === "PENDING" && row.due_date.slice(0, 10) < todayKey,
+    effectiveName: row.effective_name,
+    effectiveCategoryId: row.effective_category_id,
+    effectiveOwnerId: row.effective_owner_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
-}
-
-function resolvePaidAt(paidAt?: string): string {
-  if (paidAt === undefined) {
-    return nowIsoUtc();
-  }
-
-  const trimmed = paidAt.trim();
-  normalizeDateKey(trimmed);
-  return trimmed;
 }
 
 function validateRequiredId(id: string, message: string): string {
@@ -119,6 +251,9 @@ async function getActiveInstallmentRow(
        i.due_date,
        i.paid_at,
        i.status,
+       ${EFFECTIVE_SQL.name} AS effective_name,
+       ${EFFECTIVE_SQL.categoryId} AS effective_category_id,
+       ${EFFECTIVE_SQL.ownerId} AS effective_owner_id,
        i.created_at,
        i.updated_at
      FROM installments i
@@ -193,6 +328,9 @@ export async function getInstallmentById(
        i.due_date,
        i.paid_at,
        i.status,
+       ${EFFECTIVE_SQL.name} AS effective_name,
+       ${EFFECTIVE_SQL.categoryId} AS effective_category_id,
+       ${EFFECTIVE_SQL.ownerId} AS effective_owner_id,
        i.created_at,
        i.updated_at
      FROM installments i
@@ -226,24 +364,71 @@ export async function listInstallmentsByTransaction(
 
   const rows = await db.getAllAsync<InstallmentRow>(
     `SELECT
-       id,
-       transaction_id,
-       number,
-       amount,
-       paid_amount,
-       due_date,
-       paid_at,
-       status,
-       created_at,
-       updated_at
-     FROM installments
-     WHERE transaction_id = ? AND deleted_at IS NULL
-     ORDER BY number ASC`,
+       i.id,
+       i.transaction_id,
+       i.number,
+       i.amount,
+       i.paid_amount,
+       i.due_date,
+       i.paid_at,
+       i.status,
+       ${EFFECTIVE_SQL.name} AS effective_name,
+       ${EFFECTIVE_SQL.categoryId} AS effective_category_id,
+       ${EFFECTIVE_SQL.ownerId} AS effective_owner_id,
+       i.created_at,
+       i.updated_at
+     FROM installments i
+     INNER JOIN transactions t ON t.id = i.transaction_id
+     WHERE i.transaction_id = ? AND i.deleted_at IS NULL
+     ORDER BY i.number ASC`,
     transactionId
   );
 
   const todayKey = toLocalDateKey(referenceDate);
   return rows.map((row) => mapInstallmentRow(row, todayKey));
+}
+
+export async function listInstallmentPayments(
+  db: SQLite.SQLiteDatabase,
+  installmentId: string
+): Promise<InstallmentPayment[]> {
+  const validId = validateRequiredId(
+    installmentId,
+    "O identificador da parcela é obrigatório."
+  );
+
+  const rows = await db.getAllAsync<InstallmentPaymentRow>(
+    `SELECT id, installment_id, amount, paid_at, created_at, updated_at
+     FROM installment_payments
+     WHERE installment_id = ? AND deleted_at IS NULL
+     ORDER BY paid_at ASC, created_at ASC, id ASC`,
+    validId
+  );
+
+  return rows.map(mapInstallmentPaymentRow);
+}
+
+export async function listPaymentsByTransaction(
+  db: SQLite.SQLiteDatabase,
+  transactionId: string
+): Promise<InstallmentPayment[]> {
+  const validId = validateRequiredId(
+    transactionId,
+    "O identificador do lançamento é obrigatório."
+  );
+
+  const rows = await db.getAllAsync<InstallmentPaymentRow>(
+    `SELECT ip.id, ip.installment_id, ip.amount, ip.paid_at, ip.created_at, ip.updated_at
+     FROM installment_payments ip
+     INNER JOIN installments i ON i.id = ip.installment_id
+     WHERE i.transaction_id = ?
+       AND i.deleted_at IS NULL
+       AND ip.deleted_at IS NULL
+     ORDER BY ip.paid_at ASC, ip.created_at ASC, ip.id ASC`,
+    validId
+  );
+
+  return rows.map(mapInstallmentPaymentRow);
 }
 
 export async function registerInstallmentPayment(
@@ -273,28 +458,19 @@ export async function registerInstallmentPayment(
       );
     }
 
-    const nextPaidCents = existing.paid_amount + paymentCents;
-    const isFullyPaid = nextPaidCents === existing.amount;
-    const nextStatus: InstallmentStatus = isFullyPaid ? "PAID" : "PENDING";
-    const nextPaidAt = isFullyPaid ? resolvedPaidAt : null;
     const timestamp = nowIsoUtc();
-
-    await txn.runAsync(
-      `UPDATE installments
-       SET paid_amount = ?, status = ?, paid_at = ?, updated_at = ?
-       WHERE id = ? AND deleted_at IS NULL`,
-      nextPaidCents,
-      nextStatus,
-      nextPaidAt,
+    const cache = await recordInstallmentPaymentInTxn(txn, {
+      installmentId: existing.id,
+      amountCents: paymentCents,
+      paidAt: resolvedPaidAt,
       timestamp,
-      existing.id
-    );
+    });
 
     updatedRow = {
       ...existing,
-      paid_amount: nextPaidCents,
-      status: nextStatus,
-      paid_at: nextPaidAt,
+      paid_amount: cache.paidAmountCents,
+      status: cache.status,
+      paid_at: cache.paidAt,
       updated_at: timestamp,
     };
   });
@@ -330,21 +506,18 @@ export async function settleInstallment(
     }
 
     const timestamp = nowIsoUtc();
-
-    await txn.runAsync(
-      `UPDATE installments
-       SET paid_amount = amount, status = 'PAID', paid_at = ?, updated_at = ?
-       WHERE id = ? AND deleted_at IS NULL`,
-      resolvedPaidAt,
+    const cache = await recordInstallmentPaymentInTxn(txn, {
+      installmentId: existing.id,
+      amountCents: existing.amount - existing.paid_amount,
+      paidAt: resolvedPaidAt,
       timestamp,
-      existing.id
-    );
+    });
 
     updatedRow = {
       ...existing,
-      paid_amount: existing.amount,
-      status: "PAID",
-      paid_at: resolvedPaidAt,
+      paid_amount: cache.paidAmountCents,
+      status: cache.status,
+      paid_at: cache.paidAt,
       updated_at: timestamp,
     };
   });
@@ -360,6 +533,31 @@ export async function revertInstallmentPayment(
   id: string,
   options: RevertInstallmentOptions
 ): Promise<Installment> {
+  return revertInstallmentPaymentInternal(
+    db,
+    id,
+    options,
+    false
+  ) as Promise<Installment>;
+}
+
+export async function revertInstallmentPaymentWithUndo(
+  db: SQLite.SQLiteDatabase,
+  id: string,
+  options: RevertInstallmentOptions
+): Promise<{ installment: Installment; receipt: UndoReceipt }> {
+  return revertInstallmentPaymentInternal(db, id, options, true) as Promise<{
+    installment: Installment;
+    receipt: UndoReceipt;
+  }>;
+}
+
+async function revertInstallmentPaymentInternal(
+  db: SQLite.SQLiteDatabase,
+  id: string,
+  options: RevertInstallmentOptions,
+  captureUndo: boolean
+): Promise<Installment | { installment: Installment; receipt: UndoReceipt }> {
   assertConfirmed(
     options.confirmed === true,
     "Confirmação explícita é obrigatória para reverter o pagamento."
@@ -370,9 +568,28 @@ export async function revertInstallmentPayment(
     "O identificador da parcela é obrigatório."
   );
   let updatedRow: InstallmentRow | null = null;
+  let receipt: UndoReceipt | undefined;
 
   await db.withExclusiveTransactionAsync(async (txn) => {
     const existing = await getActiveInstallmentRow(txn, validId);
+    const installmentBefore = captureUndo
+      ? await txn.getFirstAsync<Record<string, string | number | null>>(
+          `SELECT * FROM installments WHERE id = ?`,
+          validId
+        )
+      : null;
+    const transactionBefore = captureUndo
+      ? await txn.getFirstAsync<Record<string, string | number | null>>(
+          `SELECT * FROM transactions WHERE id = ?`,
+          existing.transaction_id
+        )
+      : null;
+    const paymentRows = captureUndo
+      ? await txn.getAllAsync<Record<string, string | number | null>>(
+          `SELECT * FROM installment_payments WHERE installment_id = ? AND deleted_at IS NULL`,
+          validId
+        )
+      : [];
 
     if (existing.status === "PENDING" && existing.paid_amount === 0) {
       throw new DatabaseError(
@@ -382,28 +599,54 @@ export async function revertInstallmentPayment(
     }
 
     const timestamp = nowIsoUtc();
-
-    await txn.runAsync(
-      `UPDATE installments
-       SET paid_amount = 0, status = 'PENDING', paid_at = NULL, updated_at = ?
-       WHERE id = ? AND deleted_at IS NULL`,
-      timestamp,
-      existing.id
+    const cache = await voidInstallmentPaymentsInTxn(
+      txn,
+      existing.id,
+      timestamp
     );
 
     updatedRow = {
       ...existing,
-      paid_amount: 0,
-      status: "PENDING",
-      paid_at: null,
+      paid_amount: cache.paidAmountCents,
+      status: cache.status,
+      paid_at: cache.paidAt,
       updated_at: timestamp,
     };
+    if (captureUndo) {
+      const installmentAfter = await txn.getFirstAsync<
+        Record<string, string | number | null>
+      >(`SELECT * FROM installments WHERE id = ?`, validId);
+      const transactionAfter = await txn.getFirstAsync<
+        Record<string, string | number | null>
+      >(`SELECT * FROM transactions WHERE id = ?`, existing.transaction_id);
+      const paymentSnapshots: UndoSnapshot[] = [];
+      for (const before of paymentRows) {
+        const after = await txn.getFirstAsync<
+          Record<string, string | number | null>
+        >(
+          `SELECT * FROM installment_payments WHERE id = ?`,
+          before.id as string
+        );
+        paymentSnapshots.push({ before, after: after! });
+      }
+      receipt = makeUndoReceipt({
+        kind: "payment-reversal",
+        id: validId,
+        timestamp,
+        transaction: { before: transactionBefore!, after: transactionAfter! },
+        installments: [
+          { before: installmentBefore!, after: installmentAfter! },
+        ],
+        payments: paymentSnapshots,
+      });
+    }
   });
 
-  return mapInstallmentRow(
+  const installment = mapInstallmentRow(
     updatedRow as unknown as InstallmentRow,
     toLocalDateKey()
   );
+  return captureUndo ? { installment, receipt: receipt! } : installment;
 }
 
 async function listGroupInstallmentRows(
@@ -421,6 +664,9 @@ async function listGroupInstallmentRows(
        i.due_date,
        i.paid_at,
        i.status,
+       ${EFFECTIVE_SQL.name} AS effective_name,
+       ${EFFECTIVE_SQL.categoryId} AS effective_category_id,
+       ${EFFECTIVE_SQL.ownerId} AS effective_owner_id,
        i.created_at,
        i.updated_at
      FROM installments i
@@ -488,20 +734,15 @@ export async function settleTransactionGroup(
     }
 
     const timestamp = nowIsoUtc();
-    const ids = matchingRows
-      .filter((row) => row.status === "PENDING")
-      .map((row) => row.id);
-
-    if (ids.length > 0) {
-      const placeholders = ids.map(() => "?").join(", ");
-      await txn.runAsync(
-        `UPDATE installments
-         SET paid_amount = amount, status = 'PAID', paid_at = ?, updated_at = ?
-         WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
-        resolvedPaidAt,
+    for (const row of matchingRows.filter(
+      (item) => item.status === "PENDING"
+    )) {
+      await recordInstallmentPaymentInTxn(txn, {
+        installmentId: row.id,
+        amountCents: row.amount - row.paid_amount,
+        paidAt: resolvedPaidAt,
         timestamp,
-        ...ids
-      );
+      });
     }
 
     rows = await listGroupInstallmentRows(txn, filter.whereSql, filter.params);
@@ -554,19 +795,10 @@ export async function revertTransactionGroup(
     }
 
     const timestamp = nowIsoUtc();
-    const ids = matchingRows
-      .filter((row) => row.status === "PAID" || row.paid_amount > 0)
-      .map((row) => row.id);
-
-    if (ids.length > 0) {
-      const placeholders = ids.map(() => "?").join(", ");
-      await txn.runAsync(
-        `UPDATE installments
-         SET paid_amount = 0, status = 'PENDING', paid_at = NULL, updated_at = ?
-         WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
-        timestamp,
-        ...ids
-      );
+    for (const row of matchingRows.filter(
+      (item) => item.status === "PAID" || item.paid_amount > 0
+    )) {
+      await voidInstallmentPaymentsInTxn(txn, row.id, timestamp);
     }
 
     rows = await listGroupInstallmentRows(txn, filter.whereSql, filter.params);

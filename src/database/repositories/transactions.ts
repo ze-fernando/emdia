@@ -1,5 +1,9 @@
 import * as SQLite from "expo-sqlite";
 import {
+  computeCardInstallmentDueDates,
+  isValidCardDay,
+} from "../cardInstallments";
+import {
   addMonthsToDateKey,
   assertMonthKey,
   diffMonths,
@@ -8,9 +12,15 @@ import {
   toLocalDateKey,
 } from "../dates";
 import { DatabaseError } from "../errors";
+import {
+  effectiveCategoryFilterSql,
+  effectiveOccurrenceSql,
+} from "../effectiveOccurrence";
 import { distributeCents, fromCents, toPositiveCents } from "../money";
+import { MAX_INSTALLMENTS_COUNT } from "../transactionLimits";
 import { generateUuid, nowIsoUtc } from "../utils";
 import type { Installment, InstallmentStatus } from "./installments";
+import { makeUndoReceipt, type UndoReceipt, type UndoSnapshot } from "./undo";
 
 export type TransactionType = "INCOME" | "EXPENSE";
 export type AmountMode = "total" | "per_installment";
@@ -18,13 +28,12 @@ export type RemainderDistribution = "last" | "first";
 export type TransactionSortBy = "overdue_first" | "due_date" | "name";
 export type TransactionSortOrder = "asc" | "desc";
 
-const MAX_INSTALLMENTS_COUNT = 360;
-
 export interface Transaction {
   id: string;
   name: string;
   type: TransactionType;
   amount: number;
+  templateAmount: number | null;
   categoryId: string | null;
   ownerId: string;
   invoiceId: string | null;
@@ -39,6 +48,13 @@ export interface Transaction {
 
 export interface TransactionWithInstallments extends Transaction {
   installments: Installment[];
+}
+
+export interface TransactionDeletionSummary {
+  paidInstallments: number;
+  partiallyPaidInstallments: number;
+  unpaidInstallments: number;
+  totalInstallments: number;
 }
 
 export interface TransactionListItem {
@@ -66,6 +82,11 @@ export interface TransactionListItem {
   recurrence: boolean;
   active: boolean;
   notes: string | null;
+  /**
+   * Data da compra, preservada em lançamentos de cartão com dia de fechamento.
+   * `null` quando a data informada é o próprio vencimento.
+   */
+  purchaseDate: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -74,6 +95,10 @@ export interface CreateTransactionInput {
   name: string;
   type: TransactionType;
   amount: number;
+  /**
+   * Vencimento da 1ª parcela. Em lançamento vinculado a cartão com dia de
+   * fechamento (e não recorrente), é a data da compra.
+   */
   dueDate: string;
   ownerId: string;
   categoryId?: string | null;
@@ -116,13 +141,21 @@ export interface UpdateTransactionInput {
   recurrence?: boolean;
   active?: boolean;
   notes?: string | null;
+  amount?: number;
+  dueDate?: string;
+  installmentsCount?: number;
+  recurrenceScope?: "this" | "this_and_future" | "all";
+  occurrenceNumber?: number;
 }
 
 export interface DuplicateCheckInput {
   name: string;
+  type: TransactionType;
   amount: number;
   dueDate: string;
   ownerId: string;
+  invoiceId?: string | null;
+  recurrence?: boolean;
 }
 
 export interface TransactionListFilter {
@@ -145,6 +178,7 @@ interface TransactionRow {
   name: string;
   type: TransactionType;
   amount: number;
+  template_amount: number | null;
   category_id: string | null;
   owner_id: string;
   invoice_id: string | null;
@@ -157,6 +191,15 @@ interface TransactionRow {
   updated_at: string;
 }
 
+interface TransactionUpdateRow extends TransactionRow {
+  purchase_date: string | null;
+}
+
+interface InvoiceCycle {
+  closingDay: number;
+  dueDay: number;
+}
+
 interface InstallmentRow {
   id: string;
   transaction_id: string;
@@ -166,9 +209,18 @@ interface InstallmentRow {
   due_date: string;
   paid_at: string | null;
   status: InstallmentStatus;
+  override_name: string | null;
+  override_category_id: string | null;
+  override_category_set: number;
+  override_owner_id: string | null;
+  effective_name: string;
+  effective_category_id: string | null;
+  effective_owner_id: string;
   created_at: string;
   updated_at: string;
 }
+
+const EFFECTIVE_SQL = effectiveOccurrenceSql("i", "t");
 
 interface TransactionListRow {
   installment_id: string;
@@ -193,6 +245,7 @@ interface TransactionListRow {
   recurrence: number;
   active: number;
   notes: string | null;
+  purchase_date: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -214,12 +267,71 @@ interface PreparedTransaction {
   allowDuplicate: boolean;
 }
 
+interface InstallmentSchedule {
+  purchaseDate: string | null;
+  dueDates: string[];
+}
+
+async function resolveInvoiceCycle(
+  db: SQLite.SQLiteDatabase,
+  invoiceId: string | null
+): Promise<InvoiceCycle | null> {
+  if (invoiceId === null) {
+    return null;
+  }
+
+  const row = await db.getFirstAsync<{
+    due_day: number;
+    closing_day: number | null;
+  }>(
+    `SELECT due_day, closing_day FROM invoices WHERE id = ? AND deleted_at IS NULL`,
+    invoiceId
+  );
+  if (
+    !row ||
+    !isValidCardDay(row.closing_day) ||
+    !isValidCardDay(row.due_day)
+  ) {
+    return null;
+  }
+
+  return { closingDay: row.closing_day, dueDay: row.due_day };
+}
+
+function buildInstallmentSchedule(
+  cycle: InvoiceCycle | null,
+  recurrence: boolean,
+  dateKey: string,
+  installmentsCount: number
+): InstallmentSchedule {
+  if (cycle === null || recurrence) {
+    return {
+      purchaseDate: null,
+      dueDates: Array.from({ length: installmentsCount }, (_, index) =>
+        addMonthsToDateKey(dateKey, index)
+      ),
+    };
+  }
+
+  return {
+    purchaseDate: dateKey,
+    dueDates: computeCardInstallmentDueDates({
+      purchaseDate: dateKey,
+      closingDay: cycle.closingDay,
+      dueDay: cycle.dueDay,
+      installmentsCount,
+    }),
+  };
+}
+
 function mapTransactionRow(row: TransactionRow): Transaction {
   return {
     id: row.id,
     name: row.name,
     type: row.type,
     amount: fromCents(row.amount),
+    templateAmount:
+      row.template_amount !== null ? fromCents(row.template_amount) : null,
     categoryId: row.category_id,
     ownerId: row.owner_id,
     invoiceId: row.invoice_id,
@@ -231,6 +343,20 @@ function mapTransactionRow(row: TransactionRow): Transaction {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+/**
+ * Quantidade de parcelas que a compra tem hoje. Excluir as parcelas abertas
+ * preserva as pagas e não atualiza `installments_count`, então, em compras
+ * não recorrentes, a contagem real é a de parcelas ativas. Recorrentes geram
+ * ocorrências sob demanda e mantêm o valor gravado.
+ */
+function resolveActiveInstallmentsCount(
+  storedCount: number,
+  recurrence: boolean,
+  activeCount: number
+): number {
+  return recurrence || activeCount === 0 ? storedCount : activeCount;
 }
 
 function mapInstallmentRow(row: InstallmentRow, todayKey: string): Installment {
@@ -245,6 +371,9 @@ function mapInstallmentRow(row: InstallmentRow, todayKey: string): Installment {
     paidAt: row.paid_at,
     status: row.status,
     isOverdue: row.status === "PENDING" && row.due_date.slice(0, 10) < todayKey,
+    effectiveName: row.effective_name,
+    effectiveCategoryId: row.effective_category_id,
+    effectiveOwnerId: row.effective_owner_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -398,6 +527,7 @@ async function assertForeignKeysExist(
 async function findDuplicatesInTxn(
   db: SQLite.SQLiteDatabase,
   name: string,
+  type: TransactionType,
   amountCents: number,
   dueDateKey: string,
   ownerId: string
@@ -410,6 +540,7 @@ async function findDuplicatesInTxn(
        t.name,
        t.type,
        t.amount,
+       t.template_amount,
        t.category_id,
        t.owner_id,
        t.invoice_id,
@@ -426,11 +557,13 @@ async function findDuplicatesInTxn(
       AND i.number = 1
       AND i.deleted_at IS NULL
      WHERE t.owner_id = ?
+       AND t.type = ?
        AND t.amount = ?
        AND substr(i.due_date, 1, 10) = ?
        AND t.deleted_at IS NULL
      ORDER BY t.created_at ASC`,
     ownerId,
+    type,
     amountCents,
     dueDateKey
   );
@@ -453,12 +586,20 @@ async function createTransactionInTxn(
     prepared.invoiceId
   );
 
+  const schedule = buildInstallmentSchedule(
+    await resolveInvoiceCycle(txn, prepared.invoiceId),
+    prepared.recurrence,
+    prepared.dueDateKey,
+    prepared.installmentsCount
+  );
+
   if (!prepared.allowDuplicate) {
     const duplicates = await findDuplicatesInTxn(
       txn,
       prepared.name,
+      prepared.type,
       prepared.totalCents,
-      prepared.dueDateKey,
+      schedule.dueDates[0],
       prepared.ownerId
     );
 
@@ -472,6 +613,7 @@ async function createTransactionInTxn(
 
   const transactionId = generateUuid();
   const timestamp = nowIsoUtc();
+  const templateAmountCents = prepared.recurrence ? prepared.totalCents : null;
 
   await txn.runAsync(
     `INSERT INTO transactions (
@@ -479,6 +621,7 @@ async function createTransactionInTxn(
        name,
        type,
        amount,
+       template_amount,
        category_id,
        owner_id,
        invoice_id,
@@ -487,14 +630,16 @@ async function createTransactionInTxn(
        recurrence,
        active,
        notes,
+       purchase_date,
        created_at,
        updated_at,
        deleted_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
     transactionId,
     prepared.name,
     prepared.type,
     prepared.totalCents,
+    templateAmountCents,
     prepared.categoryId,
     prepared.ownerId,
     prepared.invoiceId,
@@ -503,6 +648,7 @@ async function createTransactionInTxn(
     prepared.recurrence ? 1 : 0,
     prepared.active ? 1 : 0,
     prepared.notes,
+    schedule.purchaseDate,
     timestamp,
     timestamp
   );
@@ -514,7 +660,7 @@ async function createTransactionInTxn(
     const installmentId = generateUuid();
     const installmentNumber = index + 1;
     const installmentAmountCents = prepared.installmentAmountsCents[index];
-    const installmentDueDate = addMonthsToDateKey(prepared.dueDateKey, index);
+    const installmentDueDate = schedule.dueDates[index];
 
     await txn.runAsync(
       `INSERT INTO installments (
@@ -550,6 +696,9 @@ async function createTransactionInTxn(
       paidAt: null,
       status: "PENDING",
       isOverdue: installmentDueDate < todayKey,
+      effectiveName: prepared.name,
+      effectiveCategoryId: prepared.categoryId,
+      effectiveOwnerId: prepared.ownerId,
       createdAt: timestamp,
       updatedAt: timestamp,
     });
@@ -560,6 +709,8 @@ async function createTransactionInTxn(
     name: prepared.name,
     type: prepared.type,
     amount: fromCents(prepared.totalCents),
+    templateAmount:
+      templateAmountCents !== null ? fromCents(templateAmountCents) : null,
     categoryId: prepared.categoryId,
     ownerId: prepared.ownerId,
     invoiceId: prepared.invoiceId,
@@ -579,6 +730,7 @@ export async function findDuplicateTransactions(
   input: DuplicateCheckInput
 ): Promise<Transaction[]> {
   const name = validateTransactionName(input.name);
+  const type = validateTransactionType(input.type);
   const amountCents = toPositiveCents(input.amount);
   const dueDateKey = normalizeDateKey(input.dueDate);
   const ownerId = validateRequiredId(
@@ -586,7 +738,21 @@ export async function findDuplicateTransactions(
     "O responsável é obrigatório."
   );
 
-  return findDuplicatesInTxn(db, name, amountCents, dueDateKey, ownerId);
+  const [firstDueDate] = buildInstallmentSchedule(
+    await resolveInvoiceCycle(db, input.invoiceId ?? null),
+    input.recurrence ?? false,
+    dueDateKey,
+    1
+  ).dueDates;
+
+  return findDuplicatesInTxn(
+    db,
+    name,
+    type,
+    amountCents,
+    firstDueDate,
+    ownerId
+  );
 }
 
 export async function createTransaction(
@@ -737,19 +903,27 @@ async function fetchInstallmentsByTransactionId(
 ): Promise<Installment[]> {
   const rows = await db.getAllAsync<InstallmentRow>(
     `SELECT
-       id,
-       transaction_id,
-       number,
-       amount,
-       paid_amount,
-       due_date,
-       paid_at,
-       status,
-       created_at,
-       updated_at
-     FROM installments
-     WHERE transaction_id = ? AND deleted_at IS NULL
-     ORDER BY number ASC`,
+       i.id,
+       i.transaction_id,
+       i.number,
+       i.amount,
+       i.paid_amount,
+       i.due_date,
+       i.paid_at,
+       i.status,
+       i.override_name,
+       i.override_category_id,
+       i.override_category_set,
+       i.override_owner_id,
+       ${EFFECTIVE_SQL.name} AS effective_name,
+       ${EFFECTIVE_SQL.categoryId} AS effective_category_id,
+       ${EFFECTIVE_SQL.ownerId} AS effective_owner_id,
+       i.created_at,
+       i.updated_at
+     FROM installments i
+     INNER JOIN transactions t ON t.id = i.transaction_id
+     WHERE i.transaction_id = ? AND i.deleted_at IS NULL
+     ORDER BY i.number ASC`,
     transactionId
   );
 
@@ -771,6 +945,7 @@ export async function getTransactionById(
        name,
        type,
        amount,
+       template_amount,
        category_id,
        owner_id,
        invoice_id,
@@ -798,6 +973,11 @@ export async function getTransactionById(
 
   return {
     ...mapTransactionRow(row),
+    installmentsCount: resolveActiveInstallmentsCount(
+      row.installments_count,
+      row.recurrence === 1,
+      installments.length
+    ),
     installments,
   };
 }
@@ -817,6 +997,7 @@ export async function getTransactionGroup(
        name,
        type,
        amount,
+       template_amount,
        category_id,
        owner_id,
        invoice_id,
@@ -848,6 +1029,11 @@ export async function getTransactionGroup(
     );
     result.push({
       ...mapTransactionRow(row),
+      installmentsCount: resolveActiveInstallmentsCount(
+        row.installments_count,
+        row.recurrence === 1,
+        installments.length
+      ),
       installments,
     });
   }
@@ -867,12 +1053,13 @@ export async function updateTransaction(
   let updated: TransactionWithInstallments | null = null;
 
   await db.withExclusiveTransactionAsync(async (txn) => {
-    const existing = await txn.getFirstAsync<TransactionRow>(
+    const existing = await txn.getFirstAsync<TransactionUpdateRow>(
       `SELECT
          id,
          name,
          type,
          amount,
+         template_amount,
          category_id,
          owner_id,
          invoice_id,
@@ -881,6 +1068,7 @@ export async function updateTransaction(
          recurrence,
          active,
          notes,
+         purchase_date,
          created_at,
          updated_at
        FROM transactions
@@ -917,46 +1105,579 @@ export async function updateTransaction(
     const nextNotes =
       input.notes !== undefined ? normalizeNotes(input.notes) : existing.notes;
 
-    if (nextRecurrence && existing.installments_count > 1) {
+    const installmentRows = await txn.getAllAsync<InstallmentRow>(
+      `SELECT
+         i.id,
+         i.transaction_id,
+         i.number,
+         i.amount,
+         i.paid_amount,
+         i.due_date,
+         i.paid_at,
+         i.status,
+         i.override_name,
+         i.override_category_id,
+         i.override_category_set,
+         i.override_owner_id,
+         ${EFFECTIVE_SQL.name} AS effective_name,
+         ${EFFECTIVE_SQL.categoryId} AS effective_category_id,
+         ${EFFECTIVE_SQL.ownerId} AS effective_owner_id,
+         i.created_at,
+         i.updated_at
+       FROM installments i
+       INNER JOIN transactions t ON t.id = i.transaction_id
+       WHERE i.transaction_id = ? AND i.deleted_at IS NULL
+       ORDER BY i.number`,
+      existing.id
+    );
+
+    const typeChanged = nextType !== existing.type;
+    if (typeChanged) {
+      const hasInstallmentPayment = installmentRows.some(
+        (row) => row.status === "PAID" || row.paid_amount > 0
+      );
+      if (hasInstallmentPayment) {
+        throw new DatabaseError(
+          "CONFLICT",
+          "Estorne todos os pagamentos deste lançamento antes de alterar o tipo."
+        );
+      }
+
+      const ledgerPayment = (await txn.getFirstAsync<{ has_payment: number }>(
+        `SELECT EXISTS (
+           SELECT 1
+           FROM installment_payments ip
+           INNER JOIN installments i ON i.id = ip.installment_id
+           WHERE i.transaction_id = ?
+             AND i.deleted_at IS NULL
+             AND ip.deleted_at IS NULL
+         ) AS has_payment`,
+        existing.id
+      ))!;
+      if (ledgerPayment.has_payment === 1) {
+        throw new DatabaseError(
+          "CONFLICT",
+          "Estorne todos os pagamentos deste lançamento antes de alterar o tipo."
+        );
+      }
+
+      if (existing.invoice_id !== null || nextInvoiceId !== null) {
+        throw new DatabaseError(
+          "CONFLICT",
+          "Não é possível alterar o tipo de um lançamento vinculado a uma fatura. Salve a desvinculação antes de alterar o tipo."
+        );
+      }
+    }
+
+    const currentCount = resolveActiveInstallmentsCount(
+      existing.installments_count,
+      existing.recurrence === 1,
+      installmentRows.length
+    );
+    const requestedCount =
+      input.installmentsCount === undefined
+        ? currentCount
+        : validateInstallmentsCount(input.installmentsCount);
+    const baselineRow =
+      installmentRows.find(
+        (row) => row.status !== "PAID" && row.paid_amount === 0
+      ) ?? installmentRows[0];
+    const isRecurring = existing.recurrence === 1;
+    const isSplit = existing.group_id !== null;
+    const invoiceChanged =
+      input.invoiceId !== undefined && input.invoiceId !== existing.invoice_id;
+    // Em cartão com dia de fechamento (não recorrente), a data do formulário é
+    // a data da compra; senão, é o vencimento da primeira parcela em aberto.
+    // Lançamentos antigos (sem data da compra) só passam a usar o ciclo ao
+    // serem movidos para outro cartão com fechamento.
+    const cycle =
+      isRecurring || nextRecurrence
+        ? null
+        : await resolveInvoiceCycle(txn, nextInvoiceId);
+    const nextCycle =
+      existing.purchase_date !== null || invoiceChanged ? cycle : null;
+    const formDate =
+      nextCycle !== null && existing.purchase_date !== null
+        ? existing.purchase_date
+        : baselineRow?.due_date;
+    // Valores idênticos aos atuais não são uma alteração (o formulário reenvia
+    // todos os campos), então não disparam as regras de proteção.
+    const parsedDate =
+      input.dueDate === undefined ? null : normalizeDateKey(input.dueDate);
+    const movedToCycleInvoice =
+      !isRecurring && !isSplit && nextCycle !== null && invoiceChanged;
+    let requestedDate =
+      !isRecurring && parsedDate === formDate ? null : parsedDate;
+    if (movedToCycleInvoice && requestedDate === null) {
+      // Ao trocar para um cartão com fechamento, a data exibida passa a ser a
+      // data da compra e o vencimento precisa ser recalculado.
+      requestedDate = formDate ?? null;
+    }
+    const parsedAmount =
+      input.amount === undefined ? null : toPositiveCents(input.amount);
+    const requestedAmount =
+      !isRecurring && parsedAmount === existing.amount ? null : parsedAmount;
+
+    if (
+      isSplit &&
+      (requestedCount !== currentCount ||
+        requestedDate !== null ||
+        requestedAmount !== null)
+    ) {
+      throw new DatabaseError(
+        "VALIDATION_ERROR",
+        "Valor, data e parcelas não podem ser alterados em lançamentos divididos entre responsáveis."
+      );
+    }
+
+    if (existing.recurrence === 1 && requestedCount !== currentCount) {
+      throw new DatabaseError(
+        "VALIDATION_ERROR",
+        "A quantidade de parcelas não pode ser alterada em lançamentos recorrentes."
+      );
+    }
+
+    const paidRows = installmentRows.filter((row) => row.status === "PAID");
+    const partialRows = installmentRows.filter(
+      (row) => row.status !== "PAID" && row.paid_amount > 0
+    );
+    if (
+      !isRecurring &&
+      partialRows.length > 0 &&
+      (requestedAmount !== null ||
+        requestedDate !== null ||
+        requestedCount !== currentCount)
+    ) {
+      throw new DatabaseError(
+        "CONFLICT",
+        "Estorne os pagamentos parciais antes de alterar valor, data ou parcelas."
+      );
+    }
+    if (
+      existing.recurrence !== 1 &&
+      currentCount === 1 &&
+      paidRows.length > 0 &&
+      (requestedAmount !== null || requestedDate !== null)
+    ) {
+      throw new DatabaseError(
+        "CONFLICT",
+        "Estorne o pagamento para alterar valor ou data."
+      );
+    }
+    if (
+      input.recurrenceScope !== undefined &&
+      input.recurrenceScope !== "this" &&
+      input.recurrenceScope !== "this_and_future" &&
+      input.recurrenceScope !== "all"
+    ) {
+      throw new DatabaseError(
+        "VALIDATION_ERROR",
+        "Escopo da alteração recorrente inválido."
+      );
+    }
+    const targetNumber =
+      input.occurrenceNumber ?? installmentRows[0]?.number ?? 1;
+    const selectedOccurrence = installmentRows.find(
+      (row) => row.number === targetNumber
+    );
+    const currentEffectiveName =
+      selectedOccurrence?.override_name ?? existing.name;
+    const currentEffectiveCategoryId =
+      selectedOccurrence?.override_category_set === 1
+        ? selectedOccurrence.override_category_id
+        : existing.category_id;
+    const currentEffectiveOwnerId =
+      selectedOccurrence?.override_owner_id ?? existing.owner_id;
+    const currentEffectiveAmount =
+      selectedOccurrence?.amount ?? existing.template_amount ?? existing.amount;
+    const currentEffectiveDueDate = selectedOccurrence?.due_date ?? null;
+
+    const recurringNameChanged =
+      isRecurring &&
+      input.name !== undefined &&
+      nextName !== currentEffectiveName;
+    const recurringCategoryChanged =
+      isRecurring &&
+      input.categoryId !== undefined &&
+      nextCategoryId !== currentEffectiveCategoryId;
+    const recurringOwnerChanged =
+      isRecurring &&
+      input.ownerId !== undefined &&
+      nextOwnerId !== currentEffectiveOwnerId;
+    const recurringAmountChanged =
+      isRecurring &&
+      parsedAmount !== null &&
+      parsedAmount !== currentEffectiveAmount;
+    const recurringDateChanged =
+      isRecurring &&
+      parsedDate !== null &&
+      parsedDate !== currentEffectiveDueDate;
+    const anyRecurringScopedChange =
+      recurringNameChanged ||
+      recurringCategoryChanged ||
+      recurringOwnerChanged ||
+      recurringAmountChanged ||
+      recurringDateChanged;
+
+    if (
+      isRecurring &&
+      input.recurrenceScope === undefined &&
+      anyRecurringScopedChange
+    ) {
+      throw new DatabaseError(
+        "VALIDATION_ERROR",
+        "Escolha o escopo da alteração recorrente."
+      );
+    }
+    if (paidRows.length > 0 && invoiceChanged) {
+      throw new DatabaseError(
+        "CONFLICT",
+        "A fatura de parcelas pagas não pode ser alterada."
+      );
+    }
+
+    let nextPurchaseDate = existing.purchase_date;
+    if (!isRecurring && !isSplit) {
+      nextPurchaseDate =
+        nextCycle === null ? null : (requestedDate ?? existing.purchase_date);
+    }
+    let nextTotalCents = requestedAmount ?? existing.amount;
+    let nextInstallmentsCount = currentCount;
+    let txName = nextName;
+    let txCategoryId = nextCategoryId;
+    let txOwnerId = nextOwnerId;
+    let txTemplateAmountCents: number | null = nextRecurrence
+      ? (existing.template_amount ?? existing.amount)
+      : null;
+    let recurringScopeRows: InstallmentRow[] | null = null;
+    let recurringScopeIdSet: Set<string> | null = null;
+    const applyRecurringName =
+      isRecurring &&
+      input.recurrenceScope !== undefined &&
+      input.name !== undefined;
+    const applyRecurringCategory =
+      isRecurring &&
+      input.recurrenceScope !== undefined &&
+      input.categoryId !== undefined;
+    const applyRecurringOwner =
+      isRecurring &&
+      input.recurrenceScope !== undefined &&
+      input.ownerId !== undefined;
+    const applyRecurringAmount =
+      isRecurring &&
+      input.recurrenceScope !== undefined &&
+      parsedAmount !== null;
+    const applyRecurringDate =
+      isRecurring && input.recurrenceScope !== undefined && parsedDate !== null;
+    const hasRecurringScopedEdit =
+      applyRecurringName ||
+      applyRecurringCategory ||
+      applyRecurringOwner ||
+      applyRecurringAmount ||
+      applyRecurringDate;
+
+    if (isRecurring && input.recurrenceScope && hasRecurringScopedEdit) {
+      if (!selectedOccurrence) {
+        throw new DatabaseError("NOT_FOUND", "Ocorrência não encontrada.");
+      }
+      const scopeRows = installmentRows.filter((row) => {
+        if (row.status === "PAID" || row.paid_amount > 0) return false;
+        if (input.recurrenceScope === "this")
+          return row.number === targetNumber;
+        if (input.recurrenceScope === "this_and_future")
+          return row.number >= targetNumber;
+        return true;
+      });
+      if (scopeRows.length === 0) {
+        throw new DatabaseError(
+          "CONFLICT",
+          "Não há ocorrências em aberto neste escopo."
+        );
+      }
+      recurringScopeRows = scopeRows;
+      recurringScopeIdSet = new Set(scopeRows.map((row) => row.id));
+
+      if (input.recurrenceScope === "this") {
+        txName = existing.name;
+        txCategoryId = existing.category_id;
+        txOwnerId = existing.owner_id;
+        nextTotalCents = existing.amount;
+      } else {
+        txName = applyRecurringName ? nextName : existing.name;
+        txCategoryId = applyRecurringCategory
+          ? nextCategoryId
+          : existing.category_id;
+        txOwnerId = applyRecurringOwner ? nextOwnerId : existing.owner_id;
+        nextTotalCents = applyRecurringAmount
+          ? (parsedAmount as number)
+          : existing.amount;
+        if (nextRecurrence && applyRecurringAmount) {
+          txTemplateAmountCents = parsedAmount as number;
+        }
+      }
+    } else if (isRecurring) {
+      txName = existing.name;
+      txCategoryId = existing.category_id;
+      txOwnerId = existing.owner_id;
+      nextTotalCents = existing.amount;
+    } else if (
+      existing.recurrence !== 1 &&
+      (requestedAmount !== null ||
+        requestedDate !== null ||
+        input.installmentsCount !== undefined)
+    ) {
+      const paidCents = paidRows.reduce((sum, row) => sum + row.amount, 0);
+      const openRows = installmentRows.filter(
+        (row) => row.status !== "PAID" && row.paid_amount === 0
+      );
+      // Parcelas abertas já excluídas e valor/contagem não alterados: não há
+      // saldo a redistribuir, então nada é recriado (ZIO-74).
+      const keepsDeletedOpenRows =
+        requestedAmount === null &&
+        openRows.length === 0 &&
+        requestedCount === paidRows.length;
+      const remainingCents = keepsDeletedOpenRows
+        ? 0
+        : nextTotalCents - paidCents;
+      if (remainingCents < 0)
+        throw new DatabaseError(
+          "VALIDATION_ERROR",
+          "O novo valor não pode ser menor que a soma das parcelas pagas."
+        );
+      if (remainingCents > 0 && requestedCount <= paidRows.length) {
+        throw new DatabaseError(
+          "VALIDATION_ERROR",
+          `O número de parcelas precisa ser maior que ${paidRows.length} parcelas já pagas.`
+        );
+      }
+      const openCount =
+        remainingCents === 0 ? 0 : requestedCount - paidRows.length;
+      const openAmounts =
+        openCount > 0 ? distributeCents(remainingCents, openCount, "last") : [];
+      const timestamp = nowIsoUtc();
+      const cycleDueDates =
+        nextCycle !== null && nextPurchaseDate !== null && openCount > 0
+          ? computeCardInstallmentDueDates({
+              purchaseDate: nextPurchaseDate,
+              closingDay: nextCycle.closingDay,
+              dueDay: nextCycle.dueDay,
+              installmentsCount: paidRows.length + openCount,
+            })
+          : null;
+      for (let index = 0; index < openCount; index += 1) {
+        const row = openRows[index];
+        const number = paidRows.length + index + 1;
+        const dueDate =
+          cycleDueDates?.[paidRows.length + index] ??
+          addMonthsToDateKey(
+            requestedDate ??
+              (paidRows.length > 0
+                ? (openRows[0]?.due_date ?? installmentRows[0].due_date)
+                : installmentRows[0].due_date),
+            index
+          );
+        if (row) {
+          await txn.runAsync(
+            `UPDATE installments SET number = ?, amount = ?, due_date = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+            number,
+            openAmounts[index],
+            dueDate,
+            timestamp,
+            row.id
+          );
+        } else {
+          await txn.runAsync(
+            `INSERT INTO installments (id, transaction_id, number, amount, paid_amount, due_date, paid_at, status, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, 0, ?, NULL, 'PENDING', ?, ?, NULL)`,
+            generateUuid(),
+            existing.id,
+            number,
+            openAmounts[index],
+            dueDate,
+            timestamp,
+            timestamp
+          );
+        }
+      }
+      for (const row of openRows.slice(openCount)) {
+        await txn.runAsync(
+          `UPDATE installments SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+          timestamp,
+          timestamp,
+          row.id
+        );
+      }
+      nextInstallmentsCount = paidRows.length + openCount;
+    }
+
+    if (nextRecurrence && currentCount > 1) {
       throw new DatabaseError(
         "VALIDATION_ERROR",
         "Lançamentos recorrentes não podem ser parcelados."
       );
     }
 
+    // Uma alteração em série pode propagar a categoria da ocorrência
+    // selecionada para outras. Só vínculos efetivamente preservados podem
+    // continuar usando uma categoria excluída.
+    const writesCategory =
+      applyRecurringCategory || txCategoryId !== existing.category_id;
     await assertForeignKeysExist(
       txn,
       nextOwnerId,
-      nextCategoryId,
+      writesCategory ? nextCategoryId : null,
       nextInvoiceId
     );
 
     const timestamp = nowIsoUtc();
+
+    if (
+      recurringScopeRows &&
+      recurringScopeIdSet &&
+      input.recurrenceScope !== "this"
+    ) {
+      for (const row of installmentRows) {
+        if (recurringScopeIdSet.has(row.id)) {
+          continue;
+        }
+        const nextOverrideName =
+          applyRecurringName && row.override_name === null
+            ? existing.name
+            : row.override_name;
+        const nextOverrideCategorySet =
+          applyRecurringCategory && row.override_category_set === 0
+            ? 1
+            : row.override_category_set;
+        const nextOverrideCategoryId =
+          applyRecurringCategory && row.override_category_set === 0
+            ? existing.category_id
+            : row.override_category_id;
+        const nextOverrideOwnerId =
+          applyRecurringOwner && row.override_owner_id === null
+            ? existing.owner_id
+            : row.override_owner_id;
+
+        if (
+          nextOverrideName !== row.override_name ||
+          nextOverrideCategorySet !== row.override_category_set ||
+          nextOverrideCategoryId !== row.override_category_id ||
+          nextOverrideOwnerId !== row.override_owner_id
+        ) {
+          await txn.runAsync(
+            `UPDATE installments
+             SET override_name = ?,
+                 override_category_id = ?,
+                 override_category_set = ?,
+                 override_owner_id = ?,
+                 updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL`,
+            nextOverrideName,
+            nextOverrideCategoryId,
+            nextOverrideCategorySet,
+            nextOverrideOwnerId,
+            timestamp,
+            row.id
+          );
+        }
+      }
+    }
 
     await txn.runAsync(
       `UPDATE transactions
        SET
          name = ?,
          type = ?,
+         amount = ?,
+         template_amount = ?,
          category_id = ?,
          owner_id = ?,
          invoice_id = ?,
          recurrence = ?,
          active = ?,
          notes = ?,
+         installments_count = ?,
+         purchase_date = ?,
          updated_at = ?
        WHERE id = ? AND deleted_at IS NULL`,
-      nextName,
+      txName,
       nextType,
-      nextCategoryId,
-      nextOwnerId,
+      nextTotalCents,
+      txTemplateAmountCents,
+      txCategoryId,
+      txOwnerId,
       nextInvoiceId,
       nextRecurrence ? 1 : 0,
       nextActive ? 1 : 0,
       nextNotes,
+      nextInstallmentsCount,
+      nextPurchaseDate,
       timestamp,
       existing.id
     );
+
+    if (recurringScopeRows) {
+      for (const row of recurringScopeRows) {
+        const monthOffset = row.number - targetNumber;
+        const nextRowAmount = applyRecurringAmount
+          ? (parsedAmount as number)
+          : row.amount;
+        const nextRowDueDate = applyRecurringDate
+          ? addMonthsToDateKey(parsedDate as string, monthOffset)
+          : row.due_date;
+
+        const nextOverrideName =
+          input.recurrenceScope === "this"
+            ? applyRecurringName
+              ? nextName
+              : row.override_name
+            : applyRecurringName
+              ? null
+              : row.override_name;
+        const nextOverrideCategorySet =
+          input.recurrenceScope === "this"
+            ? applyRecurringCategory
+              ? 1
+              : row.override_category_set
+            : applyRecurringCategory
+              ? 0
+              : row.override_category_set;
+        const nextOverrideCategoryId =
+          input.recurrenceScope === "this"
+            ? applyRecurringCategory
+              ? nextCategoryId
+              : row.override_category_id
+            : applyRecurringCategory
+              ? null
+              : row.override_category_id;
+        const nextOverrideOwnerId =
+          input.recurrenceScope === "this"
+            ? applyRecurringOwner
+              ? nextOwnerId
+              : row.override_owner_id
+            : applyRecurringOwner
+              ? null
+              : row.override_owner_id;
+
+        await txn.runAsync(
+          `UPDATE installments
+           SET amount = ?,
+               due_date = ?,
+               override_name = ?,
+               override_category_id = ?,
+               override_category_set = ?,
+               override_owner_id = ?,
+               updated_at = ?
+           WHERE id = ? AND deleted_at IS NULL AND status != 'PAID'`,
+          nextRowAmount,
+          nextRowDueDate,
+          nextOverrideName,
+          nextOverrideCategoryId,
+          nextOverrideCategorySet,
+          nextOverrideOwnerId,
+          timestamp,
+          row.id
+        );
+      }
+    }
 
     const installments = await fetchInstallmentsByTransactionId(
       txn,
@@ -966,14 +1687,18 @@ export async function updateTransaction(
 
     updated = {
       id: existing.id,
-      name: nextName,
+      name: txName,
       type: nextType,
-      amount: fromCents(existing.amount),
-      categoryId: nextCategoryId,
-      ownerId: nextOwnerId,
+      amount: fromCents(nextTotalCents),
+      templateAmount:
+        txTemplateAmountCents !== null
+          ? fromCents(txTemplateAmountCents)
+          : null,
+      categoryId: txCategoryId,
+      ownerId: txOwnerId,
       invoiceId: nextInvoiceId,
       groupId: existing.group_id,
-      installmentsCount: existing.installments_count,
+      installmentsCount: nextInstallmentsCount,
       recurrence: nextRecurrence,
       active: nextActive,
       notes: nextNotes,
@@ -990,14 +1715,32 @@ export async function deleteTransaction(
   db: SQLite.SQLiteDatabase,
   id: string
 ): Promise<void> {
+  await deleteTransactionInternal(db, id, false);
+}
+
+export async function deleteTransactionWithUndo(
+  db: SQLite.SQLiteDatabase,
+  id: string
+): Promise<UndoReceipt> {
+  return (await deleteTransactionInternal(db, id, true)) as UndoReceipt;
+}
+
+async function deleteTransactionInternal(
+  db: SQLite.SQLiteDatabase,
+  id: string,
+  captureUndo: boolean
+): Promise<UndoReceipt | void> {
   const validId = validateRequiredId(
     id,
     "O identificador do lançamento é obrigatório."
   );
 
+  let receipt: UndoReceipt | undefined;
   await db.withExclusiveTransactionAsync(async (txn) => {
-    const existing = await txn.getFirstAsync<{ id: string }>(
-      `SELECT id
+    const existing = await txn.getFirstAsync<
+      Record<string, string | number | null>
+    >(
+      `SELECT *
        FROM transactions
        WHERE id = ? AND deleted_at IS NULL`,
       validId
@@ -1007,26 +1750,106 @@ export async function deleteTransaction(
       throw new DatabaseError("NOT_FOUND", "Lançamento não encontrado.");
     }
 
+    const summary = await getTransactionDeletionSummary(txn, validId);
+    if (
+      summary.totalInstallments > 0 &&
+      summary.paidInstallments === summary.totalInstallments
+    ) {
+      throw new DatabaseError(
+        "CONFLICT",
+        "Todas as parcelas já foram pagas. Estorne os pagamentos para excluir o lançamento."
+      );
+    }
+
     const timestamp = nowIsoUtc();
+
+    const installmentRows = captureUndo
+      ? await txn.getAllAsync<Record<string, string | number | null>>(
+          `SELECT * FROM installments WHERE transaction_id = ? AND deleted_at IS NULL AND paid_amount = 0`,
+          validId
+        )
+      : [];
 
     await txn.runAsync(
       `UPDATE installments
        SET deleted_at = ?, updated_at = ?
-       WHERE transaction_id = ? AND deleted_at IS NULL`,
+       WHERE transaction_id = ? AND deleted_at IS NULL AND paid_amount = 0`,
       timestamp,
       timestamp,
       validId
     );
 
-    await txn.runAsync(
-      `UPDATE transactions
-       SET deleted_at = ?, updated_at = ?
-       WHERE id = ? AND deleted_at IS NULL`,
-      timestamp,
-      timestamp,
-      validId
-    );
+    if (
+      summary.paidInstallments === 0 &&
+      summary.partiallyPaidInstallments === 0
+    ) {
+      await txn.runAsync(
+        `UPDATE transactions
+         SET deleted_at = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL`,
+        timestamp,
+        timestamp,
+        validId
+      );
+    }
+
+    if (captureUndo) {
+      const afterTransaction = await txn.getFirstAsync<
+        Record<string, string | number | null>
+      >(`SELECT * FROM transactions WHERE id = ?`, validId);
+      const changedInstallments: UndoSnapshot[] = [];
+      for (const before of installmentRows) {
+        const after = await txn.getFirstAsync<
+          Record<string, string | number | null>
+        >(`SELECT * FROM installments WHERE id = ?`, before.id as string);
+        changedInstallments.push({ before, after: after! });
+      }
+      receipt = makeUndoReceipt({
+        kind: "deletion",
+        id: validId,
+        timestamp,
+        transaction:
+          afterTransaction?.deleted_at === timestamp
+            ? { before: existing, after: afterTransaction }
+            : null,
+        installments: changedInstallments,
+        payments: [],
+      });
+    }
   });
+  return receipt;
+}
+
+export async function getTransactionDeletionSummary(
+  db: SQLite.SQLiteDatabase,
+  id: string
+): Promise<TransactionDeletionSummary> {
+  const validId = validateRequiredId(
+    id,
+    "O identificador do lançamento é obrigatório."
+  );
+  const counts = await db.getFirstAsync<{
+    paid_installments: number;
+    partially_paid_installments: number;
+    unpaid_installments: number;
+    total_installments: number;
+  }>(
+    `SELECT
+       SUM(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END) AS paid_installments,
+       SUM(CASE WHEN paid_amount > 0 AND status != 'PAID' THEN 1 ELSE 0 END) AS partially_paid_installments,
+       SUM(CASE WHEN paid_amount = 0 THEN 1 ELSE 0 END) AS unpaid_installments,
+       COUNT(*) AS total_installments
+     FROM installments
+     WHERE transaction_id = ? AND deleted_at IS NULL`,
+    validId
+  );
+
+  return {
+    paidInstallments: counts?.paid_installments ?? 0,
+    partiallyPaidInstallments: counts?.partially_paid_installments ?? 0,
+    unpaidInstallments: counts?.unpaid_installments ?? 0,
+    totalInstallments: counts?.total_installments ?? 0,
+  };
 }
 
 export async function deleteTransactionGroup(
@@ -1056,28 +1879,61 @@ export async function deleteTransactionGroup(
 
     const timestamp = nowIsoUtc();
 
-    await txn.runAsync(
-      `UPDATE installments
-       SET deleted_at = ?, updated_at = ?
-       WHERE transaction_id IN (
-         SELECT id
-         FROM transactions
-         WHERE group_id = ? AND deleted_at IS NULL
-       )
-       AND deleted_at IS NULL`,
-      timestamp,
-      timestamp,
+    const transactionRows = await txn.getAllAsync<{
+      id: string;
+      paid_installments: number;
+      unpaid_installments: number;
+    }>(
+      `SELECT
+         t.id,
+         SUM(CASE WHEN i.paid_amount > 0 THEN 1 ELSE 0 END) AS paid_installments,
+         SUM(CASE WHEN i.paid_amount = 0 THEN 1 ELSE 0 END) AS unpaid_installments
+       FROM transactions t
+       LEFT JOIN installments i ON i.transaction_id = t.id AND i.deleted_at IS NULL
+       WHERE t.group_id = ? AND t.deleted_at IS NULL
+       GROUP BY t.id`,
       validGroupId
     );
 
-    await txn.runAsync(
-      `UPDATE transactions
-       SET deleted_at = ?, updated_at = ?
-       WHERE group_id = ? AND deleted_at IS NULL`,
-      timestamp,
-      timestamp,
-      validGroupId
-    );
+    const transactionsToDelete = transactionRows
+      .filter((row) => row.paid_installments === 0)
+      .map((row) => row.id);
+    const installmentTransactionIds = transactionRows
+      .filter((row) => row.unpaid_installments > 0)
+      .map((row) => row.id);
+
+    for (const transactionId of installmentTransactionIds) {
+      await txn.runAsync(
+        `UPDATE installments
+         SET deleted_at = ?, updated_at = ?
+         WHERE transaction_id = ? AND deleted_at IS NULL AND paid_amount = 0`,
+        timestamp,
+        timestamp,
+        transactionId
+      );
+    }
+
+    for (const transactionId of transactionsToDelete) {
+      await txn.runAsync(
+        `UPDATE installments
+         SET deleted_at = ?, updated_at = ?
+         WHERE transaction_id = ? AND deleted_at IS NULL`,
+        timestamp,
+        timestamp,
+        transactionId
+      );
+    }
+
+    for (const transactionId of transactionsToDelete) {
+      await txn.runAsync(
+        `UPDATE transactions
+         SET deleted_at = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL`,
+        timestamp,
+        timestamp,
+        transactionId
+      );
+    }
   });
 }
 
@@ -1103,15 +1959,15 @@ function resolveOrderBySql(
   const direction = sortOrder === "desc" ? "DESC" : "ASC";
 
   if (sortBy === "due_date") {
-    return `i.due_date ${direction}, t.name COLLATE NOCASE ${direction}, i.number ${direction}`;
+    return `i.due_date ${direction}, ${EFFECTIVE_SQL.name} COLLATE NOCASE ${direction}, i.number ${direction}`;
   }
 
   if (sortBy === "name") {
-    return `t.name COLLATE NOCASE ${direction}, i.due_date ${direction}, i.number ${direction}`;
+    return `${EFFECTIVE_SQL.name} COLLATE NOCASE ${direction}, i.due_date ${direction}, i.number ${direction}`;
   }
 
   const overdueDirection = sortOrder === "desc" ? "ASC" : "DESC";
-  return `is_overdue ${overdueDirection}, i.due_date ${direction}, t.name COLLATE NOCASE ${direction}, i.number ${direction}`;
+  return `is_overdue ${overdueDirection}, i.due_date ${direction}, ${EFFECTIVE_SQL.name} COLLATE NOCASE ${direction}, i.number ${direction}`;
 }
 
 interface ProjectedRecurrenceRow {
@@ -1133,7 +1989,7 @@ interface ProjectedRecurrenceRow {
   updated_at: string;
   first_due_date: string | null;
   last_due_date: string | null;
-  last_amount: number | null;
+  template_amount: number;
 }
 
 function sortTransactionListItems(
@@ -1173,17 +2029,34 @@ export async function listTransactions(
 
   const sharedWhereClauses: string[] = ["t.deleted_at IS NULL"];
   const sharedWhereParams: (string | number)[] = [];
+  const realFilterClauses: string[] = [];
+  const realFilterParams: (string | number)[] = [];
+  const projectedFilterClauses: string[] = [];
+  const projectedFilterParams: (string | number)[] = [];
 
-  if (filter.categoryId === "uncategorized") {
-    sharedWhereClauses.push("t.category_id IS NULL");
-  } else if (filter.categoryId !== undefined) {
-    sharedWhereClauses.push("t.category_id = ?");
-    sharedWhereParams.push(filter.categoryId);
+  if (filter.categoryId !== undefined) {
+    const effectiveCatFilter = effectiveCategoryFilterSql(
+      filter.categoryId,
+      "i",
+      "t"
+    );
+    realFilterClauses.push(effectiveCatFilter.clause);
+    realFilterParams.push(...effectiveCatFilter.params);
+
+    if (filter.categoryId === "uncategorized") {
+      projectedFilterClauses.push("t.category_id IS NULL");
+    } else {
+      projectedFilterClauses.push("t.category_id = ?");
+      projectedFilterParams.push(filter.categoryId);
+    }
   }
 
   if (filter.ownerId !== undefined) {
-    sharedWhereClauses.push("t.owner_id = ?");
-    sharedWhereParams.push(filter.ownerId);
+    realFilterClauses.push(`(${EFFECTIVE_SQL.ownerId}) = ?`);
+    realFilterParams.push(filter.ownerId);
+
+    projectedFilterClauses.push("t.owner_id = ?");
+    projectedFilterParams.push(filter.ownerId);
   }
 
   if (filter.invoiceId !== undefined) {
@@ -1205,16 +2078,25 @@ export async function listTransactions(
     const trimmedSearch = filter.search.trim();
     if (trimmedSearch.length > 0) {
       const escapedSearch = trimmedSearch.replace(/[\\%_]/g, "\\$&");
-      sharedWhereClauses.push("LOWER(t.name) LIKE LOWER(?) ESCAPE '\\'");
-      sharedWhereParams.push(`%${escapedSearch}%`);
+      realFilterClauses.push(
+        `LOWER(${EFFECTIVE_SQL.name}) LIKE LOWER(?) ESCAPE '\\'`
+      );
+      realFilterParams.push(`%${escapedSearch}%`);
+
+      projectedFilterClauses.push("LOWER(t.name) LIKE LOWER(?) ESCAPE '\\'");
+      projectedFilterParams.push(`%${escapedSearch}%`);
     }
   }
 
   const whereClauses: string[] = [
     ...sharedWhereClauses,
+    ...realFilterClauses,
     "i.deleted_at IS NULL",
   ];
-  const whereParams: (string | number)[] = [...sharedWhereParams];
+  const whereParams: (string | number)[] = [
+    ...sharedWhereParams,
+    ...realFilterParams,
+  ];
 
   let validMonth: string | null = null;
   if (filter.month !== undefined) {
@@ -1252,7 +2134,7 @@ export async function listTransactions(
     `SELECT
        i.id AS installment_id,
        t.id AS transaction_id,
-       t.name AS name,
+       ${EFFECTIVE_SQL.name} AS name,
        t.type AS type,
        i.amount AS amount,
        i.paid_amount AS paid_amount,
@@ -1265,9 +2147,9 @@ export async function listTransactions(
          WHEN i.status = 'PENDING' AND substr(i.due_date, 1, 10) < ? THEN 1
          ELSE 0
        END AS is_overdue,
-       t.category_id AS category_id,
+       ${EFFECTIVE_SQL.categoryId} AS category_id,
        c.name AS category_name,
-       t.owner_id AS owner_id,
+       ${EFFECTIVE_SQL.ownerId} AS owner_id,
        o.name AS owner_name,
        t.invoice_id AS invoice_id,
        inv.name AS invoice_name,
@@ -1275,12 +2157,13 @@ export async function listTransactions(
        t.recurrence AS recurrence,
        t.active AS active,
        t.notes AS notes,
+       t.purchase_date AS purchase_date,
        t.created_at AS created_at,
        t.updated_at AS updated_at
      FROM installments i
      INNER JOIN transactions t ON t.id = i.transaction_id
-     INNER JOIN owners o ON o.id = t.owner_id
-     LEFT JOIN categories c ON c.id = t.category_id AND c.deleted_at IS NULL
+     INNER JOIN owners o ON o.id = (${EFFECTIVE_SQL.ownerId})
+     LEFT JOIN categories c ON c.id = (${EFFECTIVE_SQL.categoryId})
      LEFT JOIN invoices inv ON inv.id = t.invoice_id AND inv.deleted_at IS NULL
      WHERE ${whereClauses.join(" AND ")}
      ORDER BY ${orderBySql}`,
@@ -1313,6 +2196,7 @@ export async function listTransactions(
     recurrence: row.recurrence === 1,
     active: row.active === 1,
     notes: row.notes,
+    purchaseDate: row.purchase_date,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }));
@@ -1350,21 +2234,16 @@ export async function listTransactions(
            ORDER BY i2.number DESC
            LIMIT 1
          ) AS last_due_date,
-         (
-           SELECT i3.amount
-           FROM installments i3
-           WHERE i3.transaction_id = t.id AND i3.deleted_at IS NULL
-           ORDER BY i3.number DESC
-           LIMIT 1
-         ) AS last_amount
+         COALESCE(t.template_amount, t.amount) AS template_amount
        FROM transactions t
        INNER JOIN owners o ON o.id = t.owner_id
-       LEFT JOIN categories c ON c.id = t.category_id AND c.deleted_at IS NULL
+       LEFT JOIN categories c ON c.id = t.category_id
        LEFT JOIN invoices inv ON inv.id = t.invoice_id AND inv.deleted_at IS NULL
        WHERE t.recurrence = 1
          AND t.active = 1
-         AND ${sharedWhereClauses.join(" AND ")}`,
-      ...sharedWhereParams
+         AND ${[...sharedWhereClauses, ...projectedFilterClauses].join(" AND ")}`,
+      ...sharedWhereParams,
+      ...projectedFilterParams
     );
 
     const projectedItems: TransactionListItem[] = [];
@@ -1383,7 +2262,7 @@ export async function listTransactions(
 
       const monthOffset = diffMonths(firstMonthKey, validMonth);
       const dueDate = addMonthsToDateKey(row.first_due_date, monthOffset);
-      const amount = fromCents(row.last_amount as number);
+      const amount = fromCents(row.template_amount);
 
       projectedItems.push({
         installmentId: `projected:${row.transaction_id}:${validMonth}`,
@@ -1410,6 +2289,7 @@ export async function listTransactions(
         recurrence: row.recurrence === 1,
         active: row.active === 1,
         notes: row.notes,
+        purchaseDate: null,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       });

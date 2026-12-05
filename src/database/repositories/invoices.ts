@@ -3,13 +3,17 @@ import { toMonthKey } from "../../shared/utils/format";
 import {
   assertMonthKey,
   getMonthDateRange,
-  normalizeDateKey,
+  resolvePaidAt,
   toLocalDateKey,
 } from "../dates";
 import { DatabaseError } from "../errors";
+import { effectiveOccurrenceSql } from "../effectiveOccurrence";
 import { fromCents, toCents, toPositiveCents } from "../money";
 import { generateUuid, nowIsoUtc } from "../utils";
-import type { InstallmentStatus } from "./installments";
+import {
+  type InstallmentStatus,
+  recordInstallmentPaymentInTxn,
+} from "./installments";
 import type { TransactionType } from "./transactions";
 
 export interface Invoice {
@@ -83,6 +87,7 @@ export interface PayInvoiceInput {
   invoiceId: string;
   month: string;
   amount?: number;
+  expectedPendingAmount?: number;
   paidAt?: string;
 }
 
@@ -174,24 +179,29 @@ const INVOICE_SELECT_FROM = `SELECT
     FROM installments i
     INNER JOIN transactions t ON t.id = i.transaction_id
     WHERE t.invoice_id = inv.id
+      AND t.type = 'EXPENSE'
       AND t.deleted_at IS NULL
       AND i.deleted_at IS NULL
       AND substr(i.due_date, 1, 10) BETWEEN ? AND ?
   ), 0) AS month_total_cents,
   COALESCE((
-    SELECT SUM(i.paid_amount)
-    FROM installments i
+    SELECT SUM(ip.amount)
+    FROM installment_payments ip
+    INNER JOIN installments i ON i.id = ip.installment_id
     INNER JOIN transactions t ON t.id = i.transaction_id
     WHERE t.invoice_id = inv.id
+      AND t.type = 'EXPENSE'
       AND t.deleted_at IS NULL
       AND i.deleted_at IS NULL
-      AND substr(i.due_date, 1, 10) BETWEEN ? AND ?
+      AND ip.deleted_at IS NULL
+      AND substr(ip.paid_at, 1, 7) = ?
   ), 0) AS month_paid_cents,
   COALESCE((
     SELECT SUM(i.amount - i.paid_amount)
     FROM installments i
     INNER JOIN transactions t ON t.id = i.transaction_id
     WHERE t.invoice_id = inv.id
+      AND t.type = 'EXPENSE'
       AND t.deleted_at IS NULL
       AND i.deleted_at IS NULL
       AND substr(i.due_date, 1, 10) BETWEEN ? AND ?
@@ -308,16 +318,6 @@ function validateRequiredInvoiceId(invoiceId: string): string {
   return trimmed;
 }
 
-function resolvePaidAt(paidAt?: string): string {
-  if (paidAt === undefined) {
-    return nowIsoUtc();
-  }
-
-  const trimmed = paidAt.trim();
-  normalizeDateKey(trimmed);
-  return trimmed;
-}
-
 async function assertInvoiceExists(
   db: SQLite.SQLiteDatabase,
   id: string
@@ -357,8 +357,7 @@ export async function listInvoices(
      ORDER BY inv.name COLLATE NOCASE ASC`,
     range.start,
     range.end,
-    range.start,
-    range.end,
+    month,
     range.start,
     range.end
   );
@@ -379,8 +378,7 @@ export async function getInvoiceById(
      WHERE inv.id = ? AND inv.deleted_at IS NULL`,
     range.start,
     range.end,
-    range.start,
-    range.end,
+    month,
     range.start,
     range.end,
     id
@@ -537,12 +535,13 @@ export async function getInvoiceMonthSummary(
 
   const range = getMonthDateRange(validMonth);
   const todayKey = toLocalDateKey(referenceDate);
+  const effective = effectiveOccurrenceSql("i", "t");
 
   const rows = await db.getAllAsync<InvoiceInstallmentRow>(
     `SELECT
        i.id AS installment_id,
        t.id AS transaction_id,
-       t.name,
+       ${effective.name} AS name,
        t.type,
        i.amount,
        i.paid_amount,
@@ -551,15 +550,16 @@ export async function getInvoiceMonthSummary(
        i.due_date,
        i.paid_at,
        i.status,
-       t.category_id,
+       ${effective.categoryId} AS category_id,
        c.name AS category_name,
-       t.owner_id,
+       ${effective.ownerId} AS owner_id,
        o.name AS owner_name
      FROM installments i
      INNER JOIN transactions t ON t.id = i.transaction_id
-     INNER JOIN owners o ON o.id = t.owner_id
-     LEFT JOIN categories c ON c.id = t.category_id AND c.deleted_at IS NULL
+     INNER JOIN owners o ON o.id = (${effective.ownerId})
+     LEFT JOIN categories c ON c.id = (${effective.categoryId})
      WHERE t.invoice_id = ?
+       AND t.type = 'EXPENSE'
        AND t.deleted_at IS NULL
        AND i.deleted_at IS NULL
        AND substr(i.due_date, 1, 10) BETWEEN ? AND ?
@@ -570,13 +570,11 @@ export async function getInvoiceMonthSummary(
   );
 
   let totalCents = 0;
-  let paidCents = 0;
   let pendingCents = 0;
   let overdueCount = 0;
 
   const installments = rows.map((row) => {
     totalCents += row.amount;
-    paidCents += row.paid_amount;
     pendingCents += row.amount - row.paid_amount;
 
     const item = mapInvoiceInstallmentRow(row, todayKey);
@@ -591,7 +589,7 @@ export async function getInvoiceMonthSummary(
     invoice,
     month: validMonth,
     totalAmount: fromCents(totalCents),
-    paidAmount: fromCents(paidCents),
+    paidAmount: invoice.monthPaid,
     pendingAmount: fromCents(pendingCents),
     overdueCount,
     installments,
@@ -607,6 +605,16 @@ export async function payInvoice(
   const resolvedPaidAt = resolvePaidAt(input.paidAt);
   const requestedCents =
     input.amount !== undefined ? toPositiveCents(input.amount) : null;
+  let expectedPendingCents: number | null = null;
+  if (requestedCents === null) {
+    if (input.expectedPendingAmount === undefined) {
+      throw new DatabaseError(
+        "VALIDATION_ERROR",
+        "Informe o valor pendente esperado para quitar a fatura."
+      );
+    }
+    expectedPendingCents = toPositiveCents(input.expectedPendingAmount);
+  }
   const range = getMonthDateRange(validMonth);
 
   let result!: PayInvoiceResult;
@@ -624,6 +632,7 @@ export async function payInvoice(
        FROM installments i
        INNER JOIN transactions t ON t.id = i.transaction_id
        WHERE t.invoice_id = ?
+         AND t.type = 'EXPENSE'
          AND t.deleted_at IS NULL
          AND i.deleted_at IS NULL
          AND i.status = 'PENDING'
@@ -637,7 +646,8 @@ export async function payInvoice(
     if (pendingRows.length === 0) {
       throw new DatabaseError(
         "CONFLICT",
-        "Não há parcelas pendentes nesta fatura para o mês informado."
+        "Não há parcelas pendentes nesta fatura para o mês informado.",
+        { currentPendingAmount: 0 }
       );
     }
 
@@ -645,6 +655,18 @@ export async function payInvoice(
       (sum, row) => sum + (row.amount - row.paid_amount),
       0
     );
+
+    if (
+      expectedPendingCents !== null &&
+      totalPendingCents !== expectedPendingCents
+    ) {
+      throw new DatabaseError(
+        "CONFLICT",
+        "O saldo mudou. Confira o valor atualizado antes de confirmar.",
+        { currentPendingAmount: fromCents(totalPendingCents) }
+      );
+    }
+
     const paymentCents =
       requestedCents === null ? totalPendingCents : requestedCents;
 
@@ -668,21 +690,13 @@ export async function payInvoice(
 
       const rowPending = row.amount - row.paid_amount;
       const allocated = Math.min(remaining, rowPending);
-      const nextPaid = row.paid_amount + allocated;
-      const isSettled = nextPaid === row.amount;
-      const nextStatus: InstallmentStatus = isSettled ? "PAID" : "PENDING";
-      const nextPaidAt = isSettled ? resolvedPaidAt : null;
-
-      await txn.runAsync(
-        `UPDATE installments
-         SET paid_amount = ?, status = ?, paid_at = ?, updated_at = ?
-         WHERE id = ? AND deleted_at IS NULL`,
-        nextPaid,
-        nextStatus,
-        nextPaidAt,
+      const cache = await recordInstallmentPaymentInTxn(txn, {
+        installmentId: row.id,
+        amountCents: allocated,
+        paidAt: resolvedPaidAt,
         timestamp,
-        row.id
-      );
+      });
+      const isSettled = cache.status === "PAID";
 
       if (isSettled) {
         settledCount += 1;
@@ -695,9 +709,9 @@ export async function payInvoice(
         transactionId: row.transaction_id,
         number: row.number,
         allocatedAmount: fromCents(allocated),
-        paidAmount: fromCents(nextPaid),
-        remainingAmount: fromCents(row.amount - nextPaid),
-        status: nextStatus,
+        paidAmount: fromCents(cache.paidAmountCents),
+        remainingAmount: fromCents(row.amount - cache.paidAmountCents),
+        status: cache.status,
       });
 
       remaining -= allocated;

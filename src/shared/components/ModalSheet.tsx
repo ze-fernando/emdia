@@ -1,10 +1,15 @@
-import { type JSX, type ReactNode, useLayoutEffect, useRef } from "react";
+import {
+  type JSX,
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import {
   Animated,
   Easing,
   KeyboardAvoidingView,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -32,6 +37,7 @@ type ModalSheetProps = {
   visible: boolean;
   scrollable?: boolean;
   onClose: () => void;
+  requestClose?: () => void;
   onDismiss?: () => void;
   title?: string;
   children: ReactNode;
@@ -42,15 +48,16 @@ export function ModalSheet({
   visible,
   scrollable = false,
   onClose,
+  requestClose,
   onDismiss,
   title,
   children,
   testID,
 }: ModalSheetProps): JSX.Element {
+  const closeRequest = requestClose ?? onClose;
   const colors = useColors();
   const styles = useThemedStyles(themedStyles);
 
-  const android = Platform.OS === "android";
   const frame = useSafeAreaFrame();
 
   const reduceMotion = useReducedMotion();
@@ -76,8 +83,15 @@ export function ModalSheet({
     return () => entrance.stop();
   }, [offset, reduceMotion, visible]);
 
+  const previousVisible = useRef(visible);
+  useEffect(() => {
+    const dismissed = previousVisible.current && !visible;
+    previousVisible.current = visible;
+    if (dismissed) onDismiss?.();
+  }, [onDismiss, visible]);
+
   useAndroidBackHandler((): boolean => {
-    onClose();
+    closeRequest();
     return true;
   }, visible);
 
@@ -85,30 +99,25 @@ export function ModalSheet({
     <Modal
       visible={visible}
       transparent
-      statusBarTranslucent={android}
-      navigationBarTranslucent={android}
-      animationType={Platform.OS === "ios" && !reduceMotion ? "fade" : "none"}
-      onRequestClose={onClose}
-      onDismiss={onDismiss}
+      statusBarTranslucent
+      navigationBarTranslucent
+      animationType="none"
+      onRequestClose={closeRequest}
       testID={testID}
     >
       <SafeAreaView
-        style={
-          android
-            ? { height: frame.height, width: frame.width }
-            : styles.safeArea
-        }
-        edges={android ? [] : ["bottom", "left", "right"]}
+        style={{ height: frame.height, width: frame.width }}
+        edges={[]}
       >
         <KeyboardAvoidingView
           style={styles.keyboardAvoiding}
-          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          behavior="height"
           testID="modal-sheet-kav"
         >
           <View style={styles.stage}>
             <Pressable
               style={styles.backdrop}
-              onPress={onClose}
+              onPress={closeRequest}
               accessibilityRole="button"
               accessibilityLabel="Fechar modal"
               testID="modal-sheet-backdrop"
@@ -123,7 +132,7 @@ export function ModalSheet({
                       {title}
                     </Text>
                     <TouchableOpacity
-                      onPress={onClose}
+                      onPress={closeRequest}
                       activeOpacity={opacity.pressed}
                       style={styles.closeButton}
                       accessibilityRole="button"
@@ -154,9 +163,6 @@ export function ModalSheet({
 }
 
 const themedStyles = createThemedStyles((colors) => ({
-  safeArea: {
-    flex: 1,
-  },
   keyboardAvoiding: {
     flex: 1,
   },

@@ -1,4 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { invalidateFinance } from "../../../shared/query/invalidateFinance";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 import type { TransactionListItem } from "../../../database";
@@ -16,7 +17,8 @@ import { PaymentModal } from "../../transactions/components/PaymentModal";
 type BillsProps = {
   bills: TransactionListItem[];
   month: string;
-  ownerName: string;
+  ownerLabel: string;
+  hasPreviousMonthsOverdue?: boolean;
   onOpen: (item?: TransactionListItem) => void;
 };
 const visibleBillCount = 4;
@@ -25,7 +27,13 @@ function isOverdueBill(bill: TransactionListItem) {
   return !bill.isProjected && bill.isOverdue;
 }
 
-export function HomeBills({ bills, month, ownerName, onOpen }: BillsProps) {
+export function HomeBills({
+  bills,
+  month,
+  ownerLabel,
+  hasPreviousMonthsOverdue,
+  onOpen,
+}: BillsProps) {
   const styles = useThemedStyles(themedStyles);
   const colors = useColors();
   const money = useMoney();
@@ -50,7 +58,7 @@ export function HomeBills({ bills, month, ownerName, onOpen }: BillsProps) {
             Para pagar
           </Text>
           <Text style={styles.subtitle}>
-            Contas de {ownerName} em {monthName}
+            Responsável: {ownerLabel} · {monthName}
           </Text>
         </View>
         {overdue > 0 && (
@@ -64,7 +72,14 @@ export function HomeBills({ bills, month, ownerName, onOpen }: BillsProps) {
       </View>
       {!pending.length && (
         <View style={styles.done}>
-          <Icon name="checkmark-circle" color={colors.success} size={22} />
+          <Icon
+            name={
+              hasPreviousMonthsOverdue ? "calendar-outline" : "checkmark-circle"
+            }
+            color={hasPreviousMonthsOverdue ? colors.textMuted : colors.success}
+            size={22}
+            testID="home-bills-empty-icon"
+          />
           <Text style={styles.doneText}>
             Nenhuma conta a pagar pendente em {monthName}.
           </Text>
@@ -151,17 +166,7 @@ export function HomeBills({ bills, month, ownerName, onOpen }: BillsProps) {
         item={paying}
         mode="pay"
         onClose={() => setPaying(null)}
-        onSuccess={() => {
-          for (const key of [
-            "monthly-summary",
-            "transactions",
-            "invoice-summary",
-            "invoices",
-            "categories",
-          ]) {
-            void client.invalidateQueries({ queryKey: [key] });
-          }
-        }}
+        onSuccess={() => invalidateFinance(client)}
       />
     </View>
   );

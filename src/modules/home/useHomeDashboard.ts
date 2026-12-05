@@ -3,34 +3,49 @@ import type { SQLiteDatabase } from "expo-sqlite";
 import {
   addMonthsToMonthKey,
   DatabaseError,
+  getFirstUseProgress,
   getMonthlySummaryWithTransactions,
   getSelfOwner,
   listCategories,
+  listCategoryColors,
+  listOwners,
   listSummaryMonths,
 } from "../../database";
 import { toMonthKey } from "../../shared/utils/format";
 import { useDatabase } from "../../state/database";
+import { queryKeys } from "../../shared/query/queryKeys";
 
 export async function loadHomeDashboard(
   db: SQLiteDatabase,
   month: string,
-  categoryId: string | null
+  categoryId: string | null,
+  ownerFilter: string | null,
+  referenceDate: Date = new Date()
 ) {
   const owner = await getSelfOwner(db);
   if (!owner)
     throw new DatabaseError("NOT_FOUND", "Responsável local não encontrado.");
-  const [{ summary, transactions }, categories, monthRows] = await Promise.all([
-    getMonthlySummaryWithTransactions(db, {
-      month,
-      ownerId: owner.id,
-      categoryId: categoryId ?? undefined,
-    }),
-    listCategories(db),
-    listSummaryMonths(db, owner.id),
-  ]);
-  const colors = new Map(
-    categories.map((category) => [category.id, category.color])
-  );
+  const allOwners = await listOwners(db);
+  const owners = allOwners.map((item) => ({
+    id: item.id,
+    name: item.id === owner.id ? "Você" : item.name,
+  }));
+  // Sem filtro (ou com responsável removido) a Início soma todos, como as faturas.
+  const selected = owners.find((item) => item.id === ownerFilter);
+  const ownerId = selected?.id;
+  const [{ summary, transactions }, categories, colors, monthRows, firstUse] =
+    await Promise.all([
+      getMonthlySummaryWithTransactions(db, {
+        month,
+        ownerId,
+        categoryId: categoryId ?? undefined,
+        referenceDate,
+      }),
+      listCategories(db),
+      listCategoryColors(db),
+      listSummaryMonths(db, ownerId),
+      getFirstUseProgress(db),
+    ]);
   const amounts = new Map<
     string,
     { id: string; name: string; color: string; cents: number }
@@ -52,7 +67,7 @@ export async function loadHomeDashboard(
   const expenses = Array.from(amounts.values())
     .sort((a, b) => b.cents - a.cents || a.name.localeCompare(b.name, "pt-BR"))
     .map(({ cents, ...group }) => ({ ...group, amount: cents / 100 }));
-  const current = toMonthKey(new Date());
+  const current = toMonthKey(referenceDate);
   const months = Array.from(
     new Set([
       current,
@@ -69,16 +84,22 @@ export async function loadHomeDashboard(
     expenses,
     categories,
     bills,
-    ownerName: owner.name,
-    ownerId: owner.id,
+    owners,
+    ownerLabel: selected?.name ?? "Todos",
+    ownerId,
     months,
+    firstUse,
   };
 }
 
-export function useHomeDashboard(month: string, categoryId: string | null) {
+export function useHomeDashboard(
+  month: string,
+  categoryId: string | null,
+  ownerId: string | null
+) {
   const db = useDatabase();
   return useQuery({
-    queryKey: ["monthly-summary", "dashboard", month, categoryId],
-    queryFn: () => loadHomeDashboard(db, month, categoryId),
+    queryKey: queryKeys.monthlySummary.dashboard(month, categoryId, ownerId),
+    queryFn: () => loadHomeDashboard(db, month, categoryId, ownerId),
   });
 }

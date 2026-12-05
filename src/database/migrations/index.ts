@@ -1,8 +1,20 @@
 import * as SQLite from "expo-sqlite";
 import { migration001InitialSchema } from "./001_initial_schema";
+import { migration002TransactionPurchaseDate } from "./002_transaction_purchase_date";
+import { migration003SelfOwnerDefaultName } from "./003_self_owner_default_name";
+import { migration004PaidAtLocalDate } from "./004_paid_at_local_date";
+import { migration005InstallmentPayments } from "./005_installment_payments";
+import { migration006RecurrenceOverridesAndTemplate } from "./006_recurrence_overrides_and_template";
 import { Migration } from "./types";
 
-export const MIGRATIONS: readonly Migration[] = [migration001InitialSchema];
+export const MIGRATIONS: readonly Migration[] = [
+  migration001InitialSchema,
+  migration002TransactionPurchaseDate,
+  migration003SelfOwnerDefaultName,
+  migration004PaidAtLocalDate,
+  migration005InstallmentPayments,
+  migration006RecurrenceOverridesAndTemplate,
+];
 
 function validateMigrations(migrations: readonly Migration[]): void {
   let previousVersion = 0;
