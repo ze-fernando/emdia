@@ -23,8 +23,8 @@ const shortLabels: Record<string, string> = {
 
 const mobileRoutes = [
   "Home",
-  "Create",
   "Categories",
+  "Create",
   "Responsibles",
   "Settings",
 ];
@@ -71,7 +71,15 @@ export function MobileTabBar({
 
     if (route.name === "Create") {
       return (
-        <View key={route.key} style={[styles.item, styles.createItem]}>
+        <View
+          key={route.key}
+          testID="tab-create"
+          style={[
+            styles.item,
+            styles.createItem,
+            grid ? styles.gridItem : undefined,
+          ]}
+        >
           <ActionMenuButton
             wide={false}
             onPress={() => {
